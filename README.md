@@ -118,3 +118,7 @@ target/debug/macstart --render DIR    # the bars as PNG files
 ```
 
 `MACSTART_CONFIG=/some/file.toml` uses another settings file.
+
+## License
+
+[MIT](LICENSE)

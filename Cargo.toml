@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "A Windows 11 style taskbar for macOS, with one bar per monitor"
+license = "MIT"
 
 [dependencies]
 block2 = "0.6"
