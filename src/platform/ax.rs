@@ -1,0 +1,201 @@
+//! A small safe layer over the Accessibility API.
+
+use std::ptr::{NonNull, null};
+use std::sync::LazyLock;
+
+use objc2_application_services::{
+    AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
+};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CFURL, CGPoint, CGSize,
+    ConcreteType,
+};
+
+use super::private_symbol;
+use crate::geometry::Rect;
+use crate::model::{AxWindow, Pid, WindowId};
+
+pub fn is_trusted() -> bool {
+    // SAFETY: no preconditions.
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Asks macOS to show its "would like to control this computer" dialog.
+pub fn request_trust() {
+    let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
+    let options = CFDictionary::from_slices(&[&*key], &[CFBoolean::new(true)]);
+    // SAFETY: the option dictionary has the documented key and value types.
+    unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) };
+}
+
+/// The app did not answer in time, as opposed to answering "no".
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unresponsive;
+
+/// A window or application element. Not `Send`: used on the worker thread only.
+#[derive(Clone)]
+pub struct Element(CFRetained<AXUIElement>);
+
+impl Element {
+    pub fn app(pid: Pid) -> Self {
+        // SAFETY: any pid is allowed; calls on a dead one return errors.
+        Self(unsafe { AXUIElement::new_application(pid) })
+    }
+
+    /// Limits how long any later call from this process may block.
+    pub fn set_global_timeout(seconds: f32) {
+        // SAFETY: on the system-wide element this sets the process default.
+        unsafe { AXUIElement::new_system_wide().set_messaging_timeout(seconds) };
+    }
+
+    fn attribute(&self, name: &'static str) -> Result<Option<CFRetained<CFType>>, Unresponsive> {
+        let mut value: *const CFType = null();
+        let name = CFString::from_static_str(name);
+        // SAFETY: `value` is a valid out-pointer and receives a +1 reference.
+        let error = unsafe { self.0.copy_attribute_value(&name, NonNull::from(&mut value)) };
+        match error {
+            AXError::Success => {
+                Ok(NonNull::new(value.cast_mut()).map(|v| unsafe { CFRetained::from_raw(v) }))
+            }
+            AXError::CannotComplete => Err(Unresponsive),
+            _ => Ok(None),
+        }
+    }
+
+    fn get<T: ConcreteType>(
+        &self,
+        name: &'static str,
+    ) -> Result<Option<CFRetained<T>>, Unresponsive> {
+        Ok(self.attribute(name)?.and_then(|v| v.downcast::<T>().ok()))
+    }
+
+    fn string(&self, name: &'static str) -> Result<Option<String>, Unresponsive> {
+        Ok(self.get::<CFString>(name)?.map(|s| s.to_string()))
+    }
+
+    fn flag(&self, name: &'static str) -> Result<bool, Unresponsive> {
+        Ok(self.get::<CFBoolean>(name)?.is_some_and(|b| b.as_bool()))
+    }
+
+    fn elements(&self, name: &'static str) -> Result<Vec<Element>, Unresponsive> {
+        let Some(list) = self.get::<CFArray>(name)? else {
+            return Ok(vec![]);
+        };
+        // SAFETY: Accessibility arrays contain CF objects; each is checked.
+        let list: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(list) };
+        Ok(list.iter().filter_map(|e| e.downcast::<AXUIElement>().ok()).map(Element).collect())
+    }
+
+    fn set(&self, name: &'static str, value: &CFType) -> bool {
+        // SAFETY: attribute values are type-checked by the receiving app.
+        let error = unsafe { self.0.set_attribute_value(&CFString::from_static_str(name), value) };
+        error == AXError::Success
+    }
+
+    fn perform(&self, action: &'static str) -> bool {
+        // SAFETY: no preconditions.
+        let error = unsafe { self.0.perform_action(&CFString::from_static_str(action)) };
+        error == AXError::Success
+    }
+
+    /// The window server's number for this window.
+    fn window_id(&self) -> Option<WindowId> {
+        type GetWindow = unsafe extern "C" fn(*const AXUIElement, *mut WindowId) -> AXError;
+        // SAFETY: private but used by every macOS window manager.
+        static GET_WINDOW: LazyLock<Option<GetWindow>> =
+            LazyLock::new(|| unsafe { private_symbol(None, c"_AXUIElementGetWindow") });
+        let mut id = 0;
+        let error = unsafe { GET_WINDOW.as_ref()?(&*self.0, &mut id) };
+        (error == AXError::Success && id != 0).then_some(id)
+    }
+
+    /// This app's windows in the visible Spaces, plus its minimized ones.
+    pub fn windows(&self) -> Result<Vec<(AxWindow, Element)>, Unresponsive> {
+        let mut out = vec![];
+        for window in self.elements("AXWindows")? {
+            let Some(id) = window.window_id() else { continue };
+            let subrole = window.string("AXSubrole")?;
+            let info = AxWindow {
+                id,
+                title: window.string("AXTitle")?.unwrap_or_default(),
+                minimized: window.flag("AXMinimized")?,
+                standard: matches!(
+                    subrole.as_deref(),
+                    // Some cross-platform toolkits report no useful subrole.
+                    None | Some("AXStandardWindow" | "AXDialog" | "AXUnknown")
+                ),
+            };
+            out.push((info, window));
+        }
+        Ok(out)
+    }
+
+    pub fn is_minimized(&self) -> bool {
+        self.flag("AXMinimized") == Ok(true)
+    }
+
+    /// Undoes `minimize`.
+    pub fn restore(&self) -> bool {
+        self.set("AXMinimized", CFBoolean::new(false))
+    }
+
+    pub fn raise(&self) {
+        self.restore();
+        self.set("AXMain", CFBoolean::new(true));
+        self.perform("AXRaise");
+    }
+
+    /// On an application element: bring it forward without raising all windows.
+    pub fn make_frontmost(&self) -> bool {
+        self.set("AXFrontmost", CFBoolean::new(true))
+    }
+
+    pub fn minimize(&self) -> bool {
+        self.set("AXMinimized", CFBoolean::new(true))
+    }
+
+    /// Presses the window's close button, so the app can ask about unsaved work.
+    pub fn close(&self) -> bool {
+        let button = self.get::<AXUIElement>("AXCloseButton").ok().flatten();
+        button.is_some_and(|b| Element(b).perform("AXPress"))
+    }
+
+    fn set_value<T>(&self, name: &'static str, kind: AXValueType, mut value: T) -> bool {
+        // SAFETY: the callers pass the type that `kind` stands for.
+        let value = unsafe { AXValue::new(kind, NonNull::from(&mut value).cast()) };
+        value.is_some_and(|v| self.set(name, &v))
+    }
+
+    pub fn resize(&self, w: f64, h: f64) -> bool {
+        self.set_value("AXSize", AXValueType::CGSize, CGSize::new(w, h))
+    }
+
+    /// Moves and resizes the window. Full-screen windows stay as they are.
+    pub fn place(&self, frame: &Rect) -> bool {
+        if self.flag("AXFullScreen") != Ok(false) {
+            return false;
+        }
+        let origin = CGPoint::new(frame.x, frame.y);
+        let go = || self.set_value("AXPosition", AXValueType::CGPoint, origin);
+        // macOS limits the size to the monitor a window is on, and may shift the
+        // window when the size changes.
+        go() && self.resize(frame.w, frame.h) && go()
+    }
+
+    /// On the Dock's application element: badge text by application path.
+    pub fn dock_badges(&self) -> Result<Vec<(String, String)>, Unresponsive> {
+        let mut out = vec![];
+        for list in self.elements("AXChildren")? {
+            for tile in list.elements("AXChildren")? {
+                let Some(badge) = tile.string("AXStatusLabel")?.filter(|b| !b.is_empty()) else {
+                    continue;
+                };
+                let path = tile.get::<CFURL>("AXURL")?.and_then(|u| u.to_file_path());
+                if let Some(path) = path {
+                    out.push((path.to_string_lossy().trim_end_matches('/').to_owned(), badge));
+                }
+            }
+        }
+        Ok(out)
+    }
+}

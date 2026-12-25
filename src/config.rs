@@ -1,0 +1,238 @@
+//! User settings, stored as TOML in Application Support.
+
+use std::path::{Path, PathBuf};
+use std::{env, fs, io};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Alignment {
+    #[default]
+    Center,
+    Left,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PinsOn {
+    #[default]
+    AllMonitors,
+    PrimaryMonitor,
+}
+
+/// Smallest and largest bar height.
+pub const HEIGHT: (f64, f64) = (32.0, 96.0);
+pub const MAGNIFICATION: (f64, f64) = (1.0, 3.0);
+pub const DUST_HOURS: f64 = 12.0;
+pub const QUIET_SECONDS: (f64, f64) = (3.0, 60.0);
+pub const MIN_ICON: f64 = 16.0;
+/// The bar is at least this much higher than its icons.
+pub const ICON_MARGIN: f64 = 12.0;
+
+/// The Dock preferences in force before MacStart hid the Dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DockBackup {
+    pub autohide: Option<bool>,
+    pub autohide_delay: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub alignment: Alignment,
+    pub pins_on: PinsOn,
+    /// Bar height in points.
+    pub height: f64,
+    /// Icon size in points.
+    pub icon_size: f64,
+    /// How much icons grow under the pointer. 1 turns magnification off.
+    pub magnification: f64,
+    /// Of the bar's background, in percent. 0 is solid, 100 is invisible.
+    pub transparency: f64,
+    /// In percent. 0 is square, 100 makes the ends of the bar half circles.
+    pub corner_rounding: f64,
+    /// Shorten zoomed and tiled windows so they end above the bar.
+    pub keep_windows_clear: bool,
+    /// Keep the macOS Dock out of the way while MacStart runs.
+    pub hide_system_dock: bool,
+    /// Icons fade when their app was not used for this many hours. 0 turns it off.
+    pub dust_hours: f64,
+    /// A watched window is done after this many seconds without a change.
+    pub quiet_seconds: f64,
+    /// Bundle identifiers of pinned apps. Missing until the first run, which
+    /// copies them from the Dock.
+    pub pins: Option<Vec<String>>,
+    pub dock_backup: Option<DockBackup>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            alignment: Alignment::Center,
+            pins_on: PinsOn::AllMonitors,
+            height: 48.0,
+            icon_size: 28.0,
+            magnification: 1.8,
+            transparency: 80.0,
+            corner_rounding: 70.0,
+            keep_windows_clear: true,
+            hide_system_dock: false,
+            dust_hours: 4.0,
+            quiet_seconds: 10.0,
+            pins: None,
+            dock_backup: None,
+        }
+    }
+}
+
+impl Config {
+    /// `MACSTART_CONFIG` overrides the location.
+    pub fn path() -> PathBuf {
+        if let Some(path) = env::var_os("MACSTART_CONFIG") {
+            return path.into();
+        }
+        let home = env::home_dir().unwrap_or_default();
+        home.join("Library/Application Support/MacStart/config.toml")
+    }
+
+    /// Reads the settings, or the defaults if there are none. A file that does
+    /// not parse is moved aside so that the next save cannot destroy it.
+    pub fn load(path: &Path) -> Self {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    eprintln!("macstart: cannot read {}: {e}", path.display());
+                }
+                return Self::default();
+            }
+        };
+        match toml::from_str::<Self>(&text) {
+            Ok(config) => config.sanitized(),
+            Err(e) => {
+                let aside = path.with_extension("toml.invalid");
+                eprintln!("macstart: {}: {e}\nmoved to {}", path.display(), aside.display());
+                if let Err(e) = fs::rename(path, &aside) {
+                    eprintln!("macstart: cannot move it: {e}");
+                }
+                Self::default()
+            }
+        }
+    }
+
+    fn sanitized(mut self) -> Self {
+        self.sanitize();
+        self
+    }
+
+    /// Brings every number into its valid range.
+    pub fn sanitize(&mut self) {
+        let default = Self::default();
+        let or = |v: f64, default: f64| if v.is_finite() { v } else { default };
+        self.height = or(self.height, default.height).clamp(HEIGHT.0, HEIGHT.1);
+        self.magnification =
+            or(self.magnification, default.magnification).clamp(MAGNIFICATION.0, MAGNIFICATION.1);
+        self.transparency = or(self.transparency, default.transparency).clamp(0.0, 100.0);
+        self.corner_rounding = or(self.corner_rounding, default.corner_rounding).clamp(0.0, 100.0);
+        self.dust_hours = or(self.dust_hours, default.dust_hours).clamp(0.0, DUST_HOURS);
+        self.quiet_seconds =
+            or(self.quiet_seconds, default.quiet_seconds).clamp(QUIET_SECONDS.0, QUIET_SECONDS.1);
+        self.icon_size =
+            or(self.icon_size, default.icon_size).clamp(MIN_ICON, self.height - ICON_MARGIN);
+    }
+
+    /// Changes the height, and the icons in proportion.
+    pub fn scale_to_height(&mut self, height: f64) {
+        self.icon_size *= height / self.height;
+        self.height = height;
+    }
+
+    pub fn reset_appearance(&mut self) {
+        let default = Self::default();
+        self.alignment = default.alignment;
+        self.height = default.height;
+        self.icon_size = default.icon_size;
+        self.magnification = default.magnification;
+        self.transparency = default.transparency;
+        self.corner_rounding = default.corner_rounding;
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(tmp, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("macstart-test-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn round_trips() {
+        let path = temp("roundtrip");
+        let config = Config {
+            pins: Some(vec!["com.apple.finder".into()]),
+            dock_backup: Some(DockBackup { autohide: Some(false), autohide_delay: None }),
+            alignment: Alignment::Left,
+            ..Default::default()
+        };
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path), config);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn partial_file_gets_defaults_and_sane_sizes() {
+        let config: Config = toml::from_str(
+            "height = 5000\nmagnification = 0\npins_on = \"primary-monitor\"\nshow_clock = true",
+        )
+        .expect("settings from older versions are ignored");
+        let config = config.sanitized();
+        assert_eq!(config.height, 96.0);
+        assert_eq!(config.magnification, 1.0);
+        assert_eq!(config.pins_on, PinsOn::PrimaryMonitor);
+        assert!(config.keep_windows_clear);
+    }
+
+    #[test]
+    fn icons_scale_with_the_bar_and_reset_keeps_the_rest() {
+        let mut c =
+            Config { pins: Some(vec!["a".into()]), hide_system_dock: true, ..Config::default() };
+        c.scale_to_height(96.0);
+        c.sanitize();
+        assert_eq!((c.height, c.icon_size), (96.0, 56.0));
+        c.scale_to_height(48.0);
+        assert_eq!(c.icon_size, 28.0);
+        (c.transparency, c.alignment) = (400.0, Alignment::Left);
+        c.corner_rounding = -5.0;
+        (c.dust_hours, c.quiet_seconds) = (-1.0, 0.0);
+        c.sanitize();
+        assert_eq!((c.transparency, c.corner_rounding), (100.0, 0.0));
+        assert_eq!((c.dust_hours, c.quiet_seconds), (0.0, 3.0));
+        c.reset_appearance();
+        assert_eq!((c.transparency, c.alignment), (80.0, Alignment::Center));
+        assert_eq!(c.corner_rounding, 70.0);
+        assert!(c.hide_system_dock && c.pins.is_some());
+    }
+
+    #[test]
+    fn broken_file_is_kept_aside() {
+        let path = temp("broken");
+        fs::write(&path, "height = = 3").unwrap();
+        assert_eq!(Config::load(&path), Config::default());
+        assert!(path.with_extension("toml.invalid").exists() && !path.exists());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

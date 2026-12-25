@@ -1,0 +1,28 @@
+[package]
+name = "macstart"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A Windows 11 style taskbar for macOS, with one bar per monitor"
+
+[dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-application-services = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
+objc2-screen-capture-kit = "0.3"
+objc2-service-management = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+strip = true

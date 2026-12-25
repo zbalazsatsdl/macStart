@@ -1,0 +1,1050 @@
+//! The bar on one monitor.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use dispatch2::{DispatchQueue, DispatchTime};
+use objc2::rc::Retained;
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
+use objc2_app_kit::{
+    NSColor, NSEvent, NSEventPhase, NSFont, NSGlassEffectView, NSPanel, NSTextAlignment,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_quartz_core::CALayer;
+
+use super::icons::Picture;
+use super::layers::{self, Layer};
+use super::{Glass, draw, glass_panel, icons};
+use crate::app::{self, MenuFor};
+use crate::config::Config;
+use crate::geometry::Rect;
+use crate::layout::{Item, Magnifier, PADDING, button_frames, drop_index, slice_frames};
+use crate::model::DisplayId;
+
+pub struct Bar {
+    pub display: DisplayId,
+    pub view: Retained<BarView>,
+    panel: Retained<NSPanel>,
+}
+
+impl Bar {
+    pub fn new(mtm: MainThreadMarker, display: DisplayId, config: &Config) -> Self {
+        let view = BarView::new(mtm, display, config);
+        let (panel, glass) = glass_panel(mtm, &view, Glass::Bar);
+        _ = view.ivars().glass.set(glass);
+        view.configure(config);
+        Self { display, view, panel }
+    }
+
+    /// Moves the bar, in AppKit screen coordinates, and makes sure it shows.
+    pub fn place(&self, mut frame: NSRect) {
+        let space = icons::color_space(self.panel.mtm());
+        if self.panel.colorSpace().as_ref() != Some(&space) {
+            self.panel.setColorSpace(Some(&space));
+            self.view.refresh();
+        }
+        frame.size.height = self.view.wanted_height();
+        if self.panel.frame() != frame {
+            self.panel.setFrame_display(frame, true);
+            self.view.refresh();
+        }
+        if !self.panel.isVisible() {
+            self.panel.orderFrontRegardless();
+        }
+    }
+
+    pub fn close(&self) {
+        self.panel.close();
+    }
+}
+
+fn opacity(config: &Config) -> f64 {
+    1.0 - config.transparency / 100.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Button(usize),
+    Slice(u64),
+    ShowDesktop,
+    Background,
+}
+
+/// A live piece of a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceView {
+    pub id: u64,
+    /// In points, as it looks in its window.
+    pub size: (f64, f64),
+    /// The window cannot be seen, so this is an old picture.
+    pub stale: bool,
+}
+
+/// Everything that can be seen, from back to front.
+struct BarLayers {
+    root: Retained<CALayer>,
+    /// Takes clicks between the shelf and the edges of the screen.
+    below: Layer,
+    shelf: Layer,
+    inner: Layer,
+    target: Layer,
+    desktop: Layer,
+    slices: HashMap<u64, Layer>,
+    buttons: HashMap<String, ButtonLayers>,
+}
+
+impl BarLayers {
+    fn new(root: Retained<CALayer>) -> Self {
+        Self {
+            below: Layer::on(&root),
+            shelf: Layer::on(&root),
+            inner: Layer::on(&root),
+            target: Layer::on(&root),
+            desktop: Layer::on(&root),
+            slices: HashMap::new(),
+            buttons: HashMap::new(),
+            root,
+        }
+    }
+}
+
+struct ButtonLayers {
+    back: Layer,
+    plate: Layer,
+    icon: Layer,
+    disc: Layer,
+    line: Layer,
+    badge: Layer,
+}
+
+impl ButtonLayers {
+    fn new(root: &CALayer) -> Self {
+        Self {
+            back: Layer::on(root),
+            plate: Layer::on(root),
+            icon: Layer::on(root),
+            disc: Layer::on(root),
+            line: Layer::on(root),
+            badge: Layer::on(root),
+        }
+    }
+
+    fn order(&self, z: f64) {
+        for layer in [&self.back, &self.plate, &self.icon, &self.disc, &self.line, &self.badge] {
+            layer.order(z);
+        }
+    }
+}
+
+struct Drag {
+    from: usize,
+    /// Pointer position within the button when the drag started.
+    grab: f64,
+    x: f64,
+}
+
+/// Animated state of a button, from 0 to 1.
+#[derive(Clone, Copy, Default)]
+struct Levels {
+    hover: f64,
+    active: f64,
+}
+
+pub struct Ivars {
+    display: DisplayId,
+    config: RefCell<Config>,
+    /// Lies behind this view, and follows the shelf.
+    glass: OnceCell<Retained<NSGlassEffectView>>,
+    items: RefCell<Vec<Item>>,
+    hover: Cell<Option<Hit>>,
+    /// Where the pointer is, or was when it left.
+    pointer: Cell<f64>,
+    /// How far magnification has faded in, from 0 to 1.
+    zoom: Cell<f64>,
+    /// How much the panel has grown to make room above the shelf.
+    room: Cell<f64>,
+    pressed: Cell<Option<(Hit, f64)>>,
+    drag: RefCell<Option<Drag>>,
+    /// The pressed icon is outside of the bar, on its way to another monitor.
+    carrying: Cell<bool>,
+    /// An icon from another monitor would land here.
+    target: Cell<bool>,
+    /// Icons that jump, and since when.
+    jumps: RefCell<HashMap<String, Instant>>,
+    slices: RefCell<Vec<SliceView>>,
+    pictures: RefCell<HashMap<u64, Picture>>,
+    layers: RefCell<Option<BarLayers>>,
+    /// Scrolling that did not make up a whole step yet.
+    scrolled: Cell<f64>,
+    levels: RefCell<HashMap<String, Levels>>,
+    animating: Cell<bool>,
+}
+
+/// Between the shelf and the edge of the screen.
+pub const GAP: f64 = 6.0;
+const DRAG_THRESHOLD: f64 = 6.0;
+/// How far above the bar an icon can be dragged before it is carried away.
+const LEASH: f64 = 16.0;
+/// Trackpad scrolling, in points, for one step back in time.
+const SCROLL_STEP: f64 = 40.0;
+const FRAME_TIME: Duration = Duration::from_millis(16);
+
+define_class!(
+    // SAFETY: overrides keep NSView's contracts; no Drop impl.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MacStartBarView"]
+    #[ivars = Ivars]
+    pub struct BarView;
+
+    impl BarView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        /// AppKit then calls `updateLayer` instead of having the view drawn.
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            self.update();
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.point_at(Some(self.position(event)));
+        }
+
+        /// The monitor has another resolution now.
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn backing_changed(&self) {
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            // Icons have a dark look, too.
+            icons::clear();
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            if let Some(app) = app::controller() {
+                app.update_titles();
+            }
+            self.point_at(Some(self.position(event)));
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.point_at(None);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let p = self.position(event);
+            self.ivars().pressed.set(self.hit(p).map(|hit| (hit, p.x)));
+            self.refresh();
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.dragged(self.position(event));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            self.released(self.position(event));
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            self.scrolled(self.position(event), event);
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let p = self.position(event);
+            let Some(hit) = self.hit(p) else { return };
+            let Some(app) = app::controller() else { return };
+            // Icons shrink back while the menu is open.
+            self.point_at(None);
+            let y = self.shelf_top();
+            match hit {
+                Hit::Button(i) => {
+                    let item = self.ivars().items.borrow().get(i).cloned();
+                    if let Some(item) = item {
+                        let x = self.resting_frames()[i].center().0;
+                        app.show_menu(self, MenuFor::App(&item), x, y);
+                    }
+                }
+                Hit::Slice(id) => app.show_menu(self, MenuFor::Slice(id), p.x, y),
+                _ => app.show_menu(self, MenuFor::Bar, p.x, y),
+            }
+        }
+    }
+);
+
+impl BarView {
+    pub fn new(mtm: MainThreadMarker, display: DisplayId, config: &Config) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            display,
+            config: RefCell::new(config.clone()),
+            glass: OnceCell::new(),
+            items: RefCell::default(),
+            hover: Cell::new(None),
+            pointer: Cell::new(0.0),
+            zoom: Cell::new(0.0),
+            room: Cell::new(0.0),
+            pressed: Cell::new(None),
+            drag: RefCell::new(None),
+            carrying: Cell::new(false),
+            target: Cell::new(false),
+            jumps: RefCell::default(),
+            slices: RefCell::default(),
+            pictures: RefCell::default(),
+            layers: RefCell::new(None),
+            scrolled: Cell::new(0.0),
+            levels: RefCell::default(),
+            animating: Cell::new(false),
+        });
+        // SAFETY: NSView's designated initializer.
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        // SAFETY: the owner is the view itself, which removes the area when it
+        // goes away.
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&this),
+                None,
+            )
+        };
+        this.addTrackingArea(&area);
+        this.setWantsLayer(true);
+        this
+    }
+
+    pub fn display(&self) -> DisplayId {
+        self.ivars().display
+    }
+
+    pub fn configure(&self, config: &Config) {
+        // The sizes may be others now.
+        icons::clear();
+        self.ivars().config.replace(config.clone());
+        self.refresh();
+    }
+
+    pub fn set_items(&self, items: Vec<Item>) {
+        let v = self.ivars();
+        if *v.items.borrow() == items {
+            return;
+        }
+        // A press or drag refers to buttons by position.
+        let moved = !v.items.borrow().iter().map(|i| &i.key).eq(items.iter().map(|i| &i.key));
+        if moved && v.drag.borrow().is_none() {
+            v.pressed.set(None);
+        }
+        v.levels.borrow_mut().retain(|key, _| items.iter().any(|i| i.key == *key));
+        let was_done = |key: &str| v.items.borrow().iter().any(|i| i.key == key && i.done);
+        let mut jumps = v.jumps.borrow_mut();
+        jumps.retain(|key, _| items.iter().any(|i| i.key == *key && i.done));
+        for item in items.iter().filter(|i| i.done && !was_done(&i.key)) {
+            jumps.insert(item.key.clone(), Instant::now());
+        }
+        drop(jumps);
+        v.items.replace(items);
+        if moved
+            && v.hover.get().is_some()
+            && let Some(window) = self.window()
+        {
+            // Another button may be under the pointer now.
+            let p = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+            v.hover.set(self.hit(p));
+        }
+        self.refresh();
+        self.animate();
+    }
+
+    /// An app, and the space its button takes up while pointed at. The frame's
+    /// height is measured from the bottom of the bar.
+    pub fn button(&self, key: &str) -> Option<(Item, Rect)> {
+        let v = self.ivars();
+        let items = v.items.borrow();
+        let i = items.iter().position(|i| i.key == key)?;
+        let frame = self.magnifier().settled(&self.resting_frames(), i)?;
+        Some((
+            items[i].clone(),
+            Rect { y: 0.0, h: v.config.borrow().height + GAP + self.overhang(), ..frame },
+        ))
+    }
+
+    pub fn set_slices(&self, slices: Vec<SliceView>) {
+        let v = self.ivars();
+        v.pictures.borrow_mut().retain(|id, _| slices.iter().any(|s| s.id == *id));
+        if v.slices.replace(slices) != *v.slices.borrow() {
+            self.refresh();
+        }
+    }
+
+    pub fn set_slice_image(&self, id: u64, image: &Picture) {
+        let v = self.ivars();
+        if v.slices.borrow().iter().any(|s| s.id == id) {
+            v.pictures.borrow_mut().insert(id, image.clone());
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// How large a slice appears, in pixels. `None` if it is not here, or if there
+    /// is no room for it.
+    pub fn slice_pixels(&self, id: u64) -> Option<(f64, f64)> {
+        let (_, frame) = self.slice_frames().into_iter().find(|(s, _)| s.id == id)?;
+        let scale = self.window().map_or(2.0, |w| w.backingScaleFactor());
+        Some((frame.w * scale, frame.h * scale))
+    }
+
+    fn slice_frames(&self) -> Vec<(SliceView, Rect)> {
+        /// Between a slice and the edges of the shelf.
+        const MARGIN: f64 = 5.0;
+        let v = self.ivars();
+        let slices = v.slices.borrow();
+        if slices.is_empty() {
+            return vec![];
+        }
+        let shelf = self.shelf();
+        let icons = self.resting_frames();
+        let scale = v.config.borrow().magnification;
+        let left = icons.last().map_or(shelf.x + PADDING, |last| {
+            last.right() + Magnifier::new(scale, shelf.w).overflow(last.w) + PADDING
+        });
+        // Clear of the rounded corner.
+        let right = shelf.right() - PADDING.max(corner_radius(&v.config.borrow()) * 0.5) - 4.0;
+        let sizes: Vec<(f64, f64)> = slices.iter().map(|s| s.size).collect();
+        let frames = slice_frames(&sizes, left, right, shelf.h - 2.0 * MARGIN);
+        let top = shelf.y + MARGIN;
+        slices.iter().copied().zip(frames.into_iter().map(|f| Rect { y: f.y + top, ..f })).collect()
+    }
+
+    /// Marks the bar as the place where a carried icon would land.
+    pub fn set_target(&self, target: bool) {
+        if self.ivars().target.replace(target) != target {
+            self.refresh();
+        }
+    }
+
+    fn position(&self, event: &NSEvent) -> NSPoint {
+        self.convertPoint_fromView(event.locationInWindow(), None)
+    }
+
+    /// The top edge of the glass. Above it there are only magnified icons.
+    fn shelf_top(&self) -> f64 {
+        self.bounds().size.height - GAP - self.ivars().config.borrow().height
+    }
+
+    /// The rounded piece of glass that holds the buttons. Unlike the Dock, it
+    /// spans the monitor.
+    fn shelf(&self) -> Rect {
+        let width = self.bounds().size.width - 2.0 * GAP;
+        Rect::new(GAP, self.shelf_top(), width, self.ivars().config.borrow().height)
+    }
+
+    /// Updates the view and puts the glass under it in place.
+    fn refresh(&self) {
+        self.setNeedsDisplay(true);
+        let Some(glass) = self.ivars().glass.get() else { return };
+        let opacity = opacity(&self.ivars().config.borrow());
+        let shelf = self.shelf();
+        // The parent view is not flipped.
+        let y = self.bounds().size.height - shelf.bottom();
+        glass.setFrame(draw::ns(Rect { y, ..shelf }));
+        glass.setCornerRadius(corner_radius(&self.ivars().config.borrow()));
+        glass.setAlphaValue(opacity);
+        glass.setHidden(opacity == 0.0);
+    }
+
+    /// How far magnified icons and their badges rise above the glass.
+    fn overhang(&self) -> f64 {
+        let v = self.ivars();
+        if v.config.borrow().magnification <= 1.0 {
+            return 0.0;
+        }
+        let icon = icon_frame(
+            Rect::new(0.0, 0.0, 999.0, v.config.borrow().height),
+            v.config.borrow().icon_size,
+            v.config.borrow().magnification,
+        );
+        (BADGE_RISE * v.config.borrow().magnification - icon.y).max(0.0).ceil()
+    }
+
+    /// The gap below the shelf belongs to the panel, so that buttons also react
+    /// at the very edge of the screen.
+    pub fn wanted_height(&self) -> f64 {
+        self.ivars().config.borrow().height + GAP + self.ivars().room.get()
+    }
+
+    fn magnifier(&self) -> Magnifier {
+        let scale = self.ivars().config.borrow().magnification;
+        let mut magnifier = Magnifier::new(scale, self.bounds().size.width - 2.0 * GAP);
+        magnifier.limits.0 += GAP;
+        magnifier.limits.1 += GAP;
+        if let Some((_, first)) = self.slice_frames().first() {
+            magnifier.limits.1 = magnifier.limits.1.min(first.x - PADDING / 2.0);
+        }
+        magnifier
+    }
+
+    fn resting_frames(&self) -> Vec<Rect> {
+        /// Between two icons.
+        const SPACING: f64 = 16.0;
+        let config = self.ivars().config.borrow();
+        let count = self.ivars().items.borrow().len();
+        let max_width = self.bounds().size.width - 2.0 * GAP;
+        let button = config.icon_size + SPACING;
+        button_frames(count, button, max_width, config.height, config.alignment)
+            .into_iter()
+            .map(|f| Rect { x: f.x + GAP, y: self.shelf_top(), ..f })
+            .collect()
+    }
+
+    /// The buttons as they look right now.
+    fn frames(&self) -> Vec<Rect> {
+        let v = self.ivars();
+        let frames = self.resting_frames();
+        if v.zoom.get() > 0.0 {
+            self.magnifier().apply(&frames, v.pointer.get(), v.zoom.get())
+        } else {
+            frames
+        }
+    }
+
+    /// `None` is the empty space above the shelf, beside icons that rise from it.
+    fn hit(&self, p: NSPoint) -> Option<Hit> {
+        let shelf = self.shelf();
+        let frames = self.frames();
+        let button = frames.iter().position(|f| p.x >= f.x && p.x < f.right());
+        if p.y < shelf.y {
+            let i = button?;
+            let scale = frames[i].w / self.resting_frames()[i].w;
+            let icon = icon_frame(frames[i], self.ivars().config.borrow().icon_size, scale);
+            return icon.contains(p.x, p.y).then_some(Hit::Button(i));
+        }
+        if p.x >= shelf.right() - PADDING {
+            return Some(Hit::ShowDesktop);
+        }
+        if let Some(i) = button {
+            return Some(Hit::Button(i));
+        }
+        let slice = self.slice_frames().into_iter().find(|(_, f)| p.x >= f.x && p.x < f.right());
+        Some(slice.map_or(Hit::Background, |(s, _)| Hit::Slice(s.id)))
+    }
+
+    /// The pointer moved, or left.
+    fn point_at(&self, p: Option<NSPoint>) {
+        let v = self.ivars();
+        if let Some(p) = p {
+            v.pointer.set(p.x);
+            if v.zoom.get() > 0.0 {
+                self.setNeedsDisplay(true);
+            }
+        }
+        self.set_hover(p.and_then(|p| self.hit(p)));
+    }
+
+    fn set_hover(&self, hover: Option<Hit>) {
+        let v = self.ivars();
+        if v.hover.replace(hover) == hover {
+            return;
+        }
+        self.setNeedsDisplay(true);
+        self.animate();
+        let key = match hover {
+            Some(Hit::Button(i)) => v.items.borrow().get(i).map(|i| i.key.clone()),
+            _ => None,
+        };
+        if let Some(app) = app::controller() {
+            app.hovered(v.display, key);
+        }
+    }
+
+    fn scrolled(&self, p: NSPoint, event: &NSEvent) {
+        let v = self.ivars();
+        // The past should not fly by after the fingers have left the trackpad.
+        let coasting = event.momentumPhase() != NSEventPhase::None;
+        if coasting || !matches!(self.hit(p), Some(Hit::Background | Hit::Slice(_))) {
+            return;
+        }
+        if event.phase() == NSEventPhase::Began {
+            v.scrolled.set(0.0);
+        }
+        let (dx, dy) = (event.scrollingDeltaX(), event.scrollingDeltaY());
+        let delta = if dx.abs() > dy.abs() { dx } else { dy };
+        let steps = if event.hasPreciseScrollingDeltas() {
+            let total = v.scrolled.get() + delta;
+            let steps = (total / SCROLL_STEP).trunc();
+            v.scrolled.set(total - steps * SCROLL_STEP);
+            steps as isize
+        } else {
+            // One notch of a mouse wheel, however fast it was turned.
+            delta.signum() as isize * isize::from(delta != 0.0)
+        };
+        if let Some(app) = app::controller().filter(|_| steps != 0) {
+            app.scroll_time(v.display, steps);
+        }
+    }
+
+    /// Where a point of this view is on the screen, in AppKit coordinates.
+    fn on_screen(&self, p: NSPoint) -> NSPoint {
+        let p = self.convertPoint_toView(p, None);
+        self.window().map_or(p, |w| w.convertPointToScreen(p))
+    }
+
+    /// Hands the icon to the controller while it is outside of the bar. Returns
+    /// whether it is.
+    fn carry(&self, item: &Item, p: NSPoint) -> bool {
+        let v = self.ivars();
+        let Some(app) = app::controller() else { return false };
+        let size = self.bounds().size;
+        let near = Rect::new(0.0, self.shelf_top() - LEASH, size.width, size.height + LEASH);
+        let away = !near.contains(p.x, p.y) && app.can_carry(item);
+        if away {
+            app.carry(v.display, item, self.on_screen(p));
+        } else if v.carrying.get() {
+            app.stop_carrying();
+        }
+        if v.carrying.replace(away) != away {
+            self.set_hover(None);
+            self.refresh();
+            self.animate();
+        }
+        away
+    }
+
+    fn dragged(&self, p: NSPoint) {
+        let v = self.ivars();
+        let x = p.x;
+        let Some((Hit::Button(from), start)) = v.pressed.get() else { return };
+        let item = v.items.borrow().get(from).cloned();
+        if item.is_some_and(|item| self.carry(&item, p)) {
+            return;
+        }
+        let frames = self.resting_frames();
+        let Some(frame) = frames.get(from).copied() else { return };
+        if v.drag.borrow().is_none() {
+            let pinned = v.items.borrow().get(from).is_some_and(|i| i.pinned);
+            if !pinned || (x - start).abs() < DRAG_THRESHOLD {
+                return;
+            }
+            v.drag.replace(Some(Drag { from, grab: (start - frame.x).clamp(0.0, frame.w), x }));
+            if let Some(app) = app::controller() {
+                app.close_flyout();
+            }
+        }
+        if let Some(drag) = v.drag.borrow_mut().as_mut() {
+            drag.x = x;
+            let center = x - drag.grab + frame.w / 2.0;
+            let to = drop_index(&frames, &v.items.borrow(), drag.from, center);
+            if to != drag.from {
+                let mut items = v.items.borrow_mut();
+                let item = items.remove(drag.from);
+                items.insert(to, item);
+                drag.from = to;
+                v.pressed.set(Some((Hit::Button(to), start)));
+            }
+        }
+        self.refresh();
+        self.animate();
+    }
+
+    fn released(&self, p: NSPoint) {
+        let v = self.ivars();
+        let pressed = v.pressed.take();
+        let dragged = v.drag.take().is_some();
+        let carried = v.carrying.take();
+        self.refresh();
+        let Some(app) = app::controller() else { return };
+        if carried {
+            let item = match pressed {
+                Some((Hit::Button(i), _)) => v.items.borrow().get(i).cloned(),
+                _ => None,
+            };
+            let landed = match item {
+                Some(item) => app.drop_carried(v.display, &item, self.on_screen(p)),
+                None => {
+                    app.stop_carrying();
+                    false
+                }
+            };
+            if landed || !dragged {
+                // Pins that were pushed aside on the way go back.
+                app.update_items();
+                self.point_at(Some(p));
+                self.animate();
+                return;
+            }
+        }
+        if dragged {
+            let order =
+                v.items.borrow().iter().filter(|i| i.pinned).map(|i| i.key.clone()).collect();
+            app.reorder_pins(order);
+            self.point_at(Some(p));
+            self.animate();
+            return;
+        }
+        let Some(hit) = self.hit(p).filter(|hit| pressed.is_some_and(|(p, _)| p == *hit)) else {
+            return;
+        };
+        match hit {
+            Hit::Button(i) => {
+                let item = v.items.borrow().get(i).cloned();
+                if let Some(item) = item {
+                    app.clicked(v.display, &item);
+                }
+            }
+            Hit::Slice(id) => app.slice_clicked(id),
+            Hit::ShowDesktop => app.show_desktop(),
+            Hit::Background => {}
+        }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.ivars().drag.borrow().is_some() || self.ivars().carrying.get()
+    }
+
+    /// Moves every button one step towards its resting look, and schedules the
+    /// next step until all of them are there.
+    fn animate(&self) {
+        let v = self.ivars();
+        if v.animating.get() {
+            return;
+        }
+        let instant = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let mut moving = false;
+        let mut step = |value: &mut f64, target: f64| {
+            *value += (target - *value) * 0.3;
+            if instant || (target - *value).abs() < 0.02 {
+                *value = target;
+            } else {
+                moving = true;
+            }
+        };
+        let pointed_at = matches!(v.hover.get(), Some(Hit::Button(_)));
+        let magnify = v.config.borrow().magnification > 1.0 && pointed_at && !self.is_dragging();
+        let mut zoom = v.zoom.get();
+        step(&mut zoom, if magnify { 1.0 } else { 0.0 });
+        v.zoom.set(zoom);
+        for (i, item) in v.items.borrow().iter().enumerate() {
+            let hovered = v.hover.get() == Some(Hit::Button(i));
+            let mut levels = v.levels.borrow_mut();
+            let level = levels.entry(item.key.clone()).or_default();
+            step(&mut level.hover, if hovered { 1.0 } else { 0.0 });
+            step(&mut level.active, active_target(item));
+        }
+        let mut jumps = v.jumps.borrow_mut();
+        jumps.retain(|_, since| !instant && since.elapsed().as_secs_f64() < JUMP_TIME);
+        let jumping = !jumps.is_empty();
+        drop(jumps);
+        let magnified = if zoom > 0.0 { self.overhang() } else { 0.0 };
+        self.make_room(if jumping { magnified.max(self.jump_height()) } else { magnified });
+        if moving || jumping {
+            v.animating.set(true);
+            let display = v.display;
+            let next = DispatchTime::try_from(FRAME_TIME).unwrap_or(DispatchTime::NOW);
+            _ = DispatchQueue::main().after(next, move || {
+                if let Some(view) = app::controller().and_then(|a| a.view(display)) {
+                    view.ivars().animating.set(false);
+                    view.setNeedsDisplay(true);
+                    view.animate();
+                }
+            });
+        }
+    }
+
+    fn jump_height(&self) -> f64 {
+        (self.ivars().config.borrow().icon_size * 0.6).round()
+    }
+
+    /// How far above its place an icon is.
+    fn jump(&self, key: &str) -> f64 {
+        let since = self.ivars().jumps.borrow().get(key).copied();
+        since.map_or(0.0, |t| jump(t.elapsed().as_secs_f64()) * self.jump_height())
+    }
+
+    /// Grows the panel upwards while icons are magnified or jump. The rest of the
+    /// time it must not cover, and take clicks from, the windows above the bar.
+    fn make_room(&self, room: f64) {
+        if self.ivars().room.replace(room) == room {
+            return;
+        }
+        if let Some(window) = self.window() {
+            let mut frame = window.frame();
+            frame.size = NSSize::new(frame.size.width, self.wanted_height());
+            window.setFrame_display(frame, true);
+        }
+    }
+
+    /// Skips animations, for rendering without a run loop. With a pointer
+    /// position, icons are magnified around it.
+    pub fn settle(&self, pointer: Option<f64>) {
+        let v = self.ivars();
+        v.pointer.set(pointer.unwrap_or(0.0));
+        v.zoom.set(if pointer.is_some() { 1.0 } else { 0.0 });
+        v.room.set(if pointer.is_some() { self.overhang() } else { 0.0 });
+        let resting = |i: &Item| (i.key.clone(), Levels { hover: 0.0, active: active_target(i) });
+        let levels = v.items.borrow().iter().map(resting).collect();
+        v.levels.replace(levels);
+    }
+
+    /// Brings the layers up to date with everything that is known.
+    fn update(&self) {
+        let v = self.ivars();
+        let Some(root) = self.layer() else { return };
+        let density = self.window().map_or(2.0, |w| w.backingScaleFactor());
+        layers::at_once(|| {
+            let mut layers = v.layers.borrow_mut();
+            let layers = layers.get_or_insert_with(|| BarLayers::new(root));
+            self.update_shelf(layers);
+            self.update_slices(layers);
+
+            let items = v.items.borrow();
+            layers.buttons.retain(|key, _| items.iter().any(|i| i.key == *key));
+            let drag = v.drag.borrow();
+            // While the icon is carried, its place in the bar stays visible.
+            let drag = drag.as_ref().filter(|_| !v.carrying.get());
+            let resting = self.resting_frames();
+            let frames = self.frames();
+            for (i, item) in items.iter().enumerate() {
+                let (Some(rest), Some(frame)) = (resting.get(i), frames.get(i)) else {
+                    // There is no room for it.
+                    layers.buttons.remove(&item.key);
+                    continue;
+                };
+                let root = &layers.root;
+                let button = layers.buttons.entry(item.key.clone());
+                let button = button.or_insert_with(|| ButtonLayers::new(root));
+                match drag.filter(|d| d.from == i) {
+                    Some(d) => {
+                        button.order(2.0);
+                        let frame = Rect { x: d.x - d.grab, ..*rest };
+                        self.update_button(button, i, item, frame, 1.0, density);
+                    }
+                    None => {
+                        button.order(1.0);
+                        let scale = frame.w / rest.w;
+                        self.update_button(button, i, item, *frame, scale, density);
+                    }
+                }
+            }
+        });
+    }
+
+    fn update_shelf(&self, layers: &BarLayers) {
+        let v = self.ivars();
+        let shelf = self.shelf();
+        let radius = corner_radius(&v.config.borrow());
+        // The glass alone never gets solid, so a plain color fades in with it.
+        // Clicks fall through wherever nothing at all is shown. That must not
+        // happen on the shelf, nor between it and the edges of the screen.
+        let backing = |alpha| NSColor::windowBackgroundColor().colorWithAlphaComponent(alpha);
+        let width = self.bounds().size.width;
+        let below = Rect::new(0.0, shelf.center().1, width, shelf.h / 2.0 + GAP);
+        layers.below.fill(below, 0.0, &backing(BARELY));
+        layers.shelf.fill(shelf, radius, &backing(opacity(&v.config.borrow()).max(BARELY)));
+        // A dark and a light line, so that the shape shows on any background.
+        let dark = NSColor::blackColor().colorWithAlphaComponent(0.18);
+        layers.shelf.outline(shelf, radius, &dark);
+        let light = NSColor::whiteColor().colorWithAlphaComponent(0.35);
+        layers.inner.outline(shelf.inset(1.0, 1.0), (radius - 1.0).max(0.0), &light);
+        if v.target.get() {
+            let accent = NSColor::controlAccentColor();
+            layers.target.fill(shelf, radius, &accent.colorWithAlphaComponent(0.25));
+            layers.target.outline(shelf, radius, &accent);
+        } else {
+            layers.target.hide();
+        }
+        if v.hover.get() == Some(Hit::ShowDesktop) {
+            let (x, y) = (shelf.right() - PADDING / 2.0 - 1.0, shelf.center().1 - 8.0);
+            let color = NSColor::labelColor().colorWithAlphaComponent(0.5);
+            layers.desktop.fill(Rect::new(x, y, 1.0, 16.0), 0.0, &color);
+        } else {
+            layers.desktop.hide();
+        }
+    }
+
+    fn update_slices(&self, layers: &mut BarLayers) {
+        let v = self.ivars();
+        let pictures = v.pictures.borrow();
+        let frames = self.slice_frames();
+        layers.slices.retain(|id, _| frames.iter().any(|(s, _)| s.id == *id));
+        for (slice, frame) in frames {
+            let layer = layers.slices.entry(slice.id).or_insert_with(|| Layer::on(&layers.root));
+            let hovered = v.hover.get() == Some(Hit::Slice(slice.id));
+            let edge = if hovered { NSColor::controlAccentColor() } else { NSColor::labelColor() };
+            let edge = edge.colorWithAlphaComponent(if hovered { 1.0 } else { 0.25 });
+            layer.outline(frame, 4.0, &edge);
+            layer.opacity(if slice.stale { 0.35 } else { 1.0 });
+            if let Some(picture) = pictures.get(&slice.id) {
+                layer.picture(frame, picture);
+            }
+        }
+    }
+
+    fn update_button(
+        &self,
+        layers: &ButtonLayers,
+        index: usize,
+        item: &Item,
+        frame: Rect,
+        scale: f64,
+        density: f64,
+    ) {
+        let v = self.ivars();
+        let config = v.config.borrow();
+        let level = v.levels.borrow().get(&item.key).copied().unwrap_or_default();
+        let plate = frame.inset(2.0, 4.0);
+        // The plate would look odd behind an icon that has outgrown it.
+        let fade = 1.0 - (scale - 1.0) / (config.magnification - 1.0).max(0.01);
+        let strength = (0.07 * level.hover + 0.10 * level.active) * fade.clamp(0.0, 1.0);
+        if strength > 0.0 {
+            let label = NSColor::labelColor();
+            layers.plate.fill(plate, 5.0, &label.colorWithAlphaComponent(strength));
+            // A second plate peeks out behind apps with several windows.
+            if item.windows.len() > 1 {
+                let back = Rect { x: plate.x + 3.0, ..plate };
+                layers.back.fill(back, 5.0, &label.colorWithAlphaComponent(strength * 0.6));
+            } else {
+                layers.back.hide();
+            }
+        } else {
+            layers.plate.hide();
+            layers.back.hide();
+        }
+
+        let pressed = v.pressed.get().map(|p| p.0) == Some(Hit::Button(index));
+        // One set of bitmaps for icons at rest, and a larger one for all that move.
+        let moving = scale > 1.0 || pressed;
+        let largest = if moving { config.magnification } else { 1.0 };
+        let mut icon = icon_frame(frame, config.icon_size, scale);
+        icon.y -= self.jump(&item.key);
+        let shrink = if pressed { icon.w * 0.07 } else { 0.0 };
+        // Pointing at a dusty icon wipes it clean for the moment.
+        let dust = if item.done { 0.0 } else { item.dust * (1.0 - level.hover) };
+        let alpha = if pressed && v.carrying.get() { 0.3 } else { 1.0 - MOST_FADED * dust };
+        let normal = icon.w / scale;
+        if let Some(picture) = icons::picture(item.path.as_deref(), normal * largest, density) {
+            layers.icon.picture(icon.inset(shrink, shrink), &picture);
+            layers.icon.opacity(alpha);
+        }
+
+        if item.done || item.watched {
+            let (name, color) = if item.done {
+                ("checkmark", NSColor::systemGreenColor())
+            } else {
+                ("eye.fill", NSColor::systemIndigoColor())
+            };
+            let size = (normal * 0.42).max(12.0);
+            let disc = icons::stamp(
+                format!("{name} {largest}"),
+                density * largest,
+                || (size, size),
+                |all| draw::symbol(name, all, &color),
+            );
+            if let Some((picture, _)) = disc {
+                let size = size * scale;
+                let (x, y) = (icon.right() - size * 0.8, icon.bottom() - size * 0.9);
+                layers.disc.picture(Rect::new(x, y, size, size), &picture);
+            }
+        } else {
+            layers.disc.hide();
+        }
+
+        if level.active > 0.0 {
+            let w = 16.0 * level.active;
+            let line = Rect::new(plate.center().0 - w / 2.0, plate.bottom() - 3.0, w, 3.0);
+            layers.line.fill(line, 1.5, &NSColor::controlAccentColor());
+        } else {
+            layers.line.hide();
+        }
+
+        let badge = item.badge.as_ref().and_then(|badge| {
+            let font = NSFont::boldSystemFontOfSize(9.0);
+            let height = 14.0;
+            let widest = (frame.w / scale - 8.0).max(height);
+            icons::stamp(
+                format!("badge {badge} {largest}"),
+                density * largest,
+                || ((draw::text_size(badge, &font).0 + 7.0).clamp(height, widest), height),
+                |all| {
+                    draw::fill(all, all.h / 2.0, &NSColor::systemRedColor());
+                    draw::text(badge, all, &font, &NSColor::whiteColor(), NSTextAlignment::Center);
+                },
+            )
+        });
+        if let Some((picture, (w, h))) = badge {
+            let (w, h) = (w * scale, h * scale);
+            let x = (icon.right() + 4.0 * scale - w).min(plate.right() - w);
+            layers.badge.picture(Rect::new(x, icon.y - BADGE_RISE * scale, w, h), &picture);
+        } else {
+            layers.badge.hide();
+        }
+    }
+}
+
+/// How far badges stick out above their icon, at normal size.
+const BADGE_RISE: f64 = 3.5;
+
+/// The icon within a button that is magnified by `scale`. Icons grow upwards
+/// from a common baseline.
+fn icon_frame(button: Rect, icon_size: f64, scale: f64) -> Rect {
+    let normal = icon_size.min(button.w / scale - 6.0);
+    let bottom = button.center().1 - 1.5 + normal / 2.0;
+    let size = normal * scale;
+    Rect::new(button.center().0 - size / 2.0, bottom - size, size, size)
+}
+
+/// What dust takes from an icon's opacity at most.
+const MOST_FADED: f64 = 0.65;
+
+/// An icon jumps this often to say that something is done.
+const JUMPS: f64 = 4.0;
+const JUMP_TIME: f64 = JUMPS * 0.55;
+
+/// How high an icon is after so many seconds, from 0 to 1. Each jump is a bit
+/// lower than the one before.
+fn jump(seconds: f64) -> f64 {
+    let jumps = seconds / JUMP_TIME * JUMPS;
+    if !(0.0..JUMPS).contains(&jumps) {
+        return 0.0;
+    }
+    let t = jumps.fract();
+    4.0 * t * (1.0 - t) * (1.0 - 0.18 * jumps.floor())
+}
+
+fn active_target(item: &Item) -> f64 {
+    if item.active { 1.0 } else { 0.0 }
+}
+
+/// Enough for the window server to send clicks, too little to see.
+const BARELY: f64 = 0.01;
+
+fn corner_radius(config: &Config) -> f64 {
+    config.height / 2.0 * config.corner_rounding / 100.0
+}
