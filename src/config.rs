@@ -21,6 +21,41 @@ pub enum PinsOn {
     PrimaryMonitor,
 }
 
+/// An sRGB color, written as `#rrggbb`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Color {
+    /// Whether black shows better on it than white.
+    pub fn is_light(self) -> bool {
+        let [r, g, b] = [self.r, self.g, self.b].map(f64::from);
+        0.299 * r + 0.587 * g + 0.114 * b > 140.0
+    }
+}
+
+impl From<Color> for String {
+    fn from(Color { r, g, b }: Color) -> Self {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+impl TryFrom<String> for Color {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.strip_prefix('#')
+            .filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .map(|n| Self { r: (n >> 16) as u8, g: (n >> 8) as u8, b: n as u8 })
+            .ok_or_else(|| format!("{s:?} is not a color like \"#1e90ff\""))
+    }
+}
+
 /// Smallest and largest bar height.
 pub const HEIGHT: (f64, f64) = (32.0, 96.0);
 pub const MAGNIFICATION: (f64, f64) = (1.0, 3.0);
@@ -48,6 +83,8 @@ pub struct Config {
     pub icon_size: f64,
     /// How much icons grow under the pointer. 1 turns magnification off.
     pub magnification: f64,
+    /// Of the bar's background. Follows the system's appearance if missing.
+    pub color: Option<Color>,
     /// Of the bar's background, in percent. 0 is solid, 100 is invisible.
     pub transparency: f64,
     /// In percent. 0 is square, 100 makes the ends of the bar half circles.
@@ -74,6 +111,7 @@ impl Default for Config {
             height: 48.0,
             icon_size: 28.0,
             magnification: 1.8,
+            color: None,
             transparency: 80.0,
             corner_rounding: 70.0,
             keep_windows_clear: true,
@@ -154,6 +192,7 @@ impl Config {
         self.height = default.height;
         self.icon_size = default.icon_size;
         self.magnification = default.magnification;
+        self.color = default.color;
         self.transparency = default.transparency;
         self.corner_rounding = default.corner_rounding;
     }
@@ -186,6 +225,7 @@ mod tests {
             pins: Some(vec!["com.apple.finder".into()]),
             dock_backup: Some(DockBackup { autohide: Some(false), autohide_delay: None }),
             alignment: Alignment::Left,
+            color: Some(Color { r: 0x1e, g: 0x90, b: 0xff }),
             ..Default::default()
         };
         config.save(&path).unwrap();
@@ -207,6 +247,17 @@ mod tests {
     }
 
     #[test]
+    fn colors_are_written_as_hex() {
+        let config: Config = toml::from_str("color = \"#1E90ff\"").unwrap();
+        let color = config.color.unwrap();
+        assert_eq!(color, Color { r: 0x1e, g: 0x90, b: 0xff });
+        assert_eq!(String::from(color), "#1e90ff");
+        for bad in ["1e90ff", "#1e90f", "#+e90ff", "#1e90ff00", "blue", ""] {
+            assert!(Color::try_from(bad.to_owned()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn icons_scale_with_the_bar_and_reset_keeps_the_rest() {
         let mut c =
             Config { pins: Some(vec!["a".into()]), hide_system_dock: true, ..Config::default() };
@@ -217,13 +268,14 @@ mod tests {
         assert_eq!(c.icon_size, 28.0);
         (c.transparency, c.alignment) = (400.0, Alignment::Left);
         c.corner_rounding = -5.0;
+        c.color = Some(Color { r: 255, g: 0, b: 0 });
         (c.dust_hours, c.quiet_seconds) = (-1.0, 0.0);
         c.sanitize();
         assert_eq!((c.transparency, c.corner_rounding), (100.0, 0.0));
         assert_eq!((c.dust_hours, c.quiet_seconds), (0.0, 3.0));
         c.reset_appearance();
         assert_eq!((c.transparency, c.alignment), (80.0, Alignment::Center));
-        assert_eq!(c.corner_rounding, 70.0);
+        assert_eq!((c.corner_rounding, c.color), (70.0, None));
         assert!(c.hide_system_dock && c.pins.is_some());
     }
 

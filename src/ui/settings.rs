@@ -6,16 +6,17 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBackingStoreType, NSButton, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSGridCell, NSGridCellPlacement, NSGridRowAlignment, NSGridView,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSTextField, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSAccessibility, NSApplication, NSBackingStoreType, NSButton, NSColorPanel, NSColorSpace,
+    NSColorWell, NSColorWellStyle, NSControlStateValueOff, NSControlStateValueOn, NSFont,
+    NSGridCell, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSSlider, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 
+use super::draw;
 use crate::app;
 use crate::config::{
-    Alignment, Config, DUST_HOURS, HEIGHT, ICON_MARGIN, MAGNIFICATION, MIN_ICON, PinsOn,
+    Alignment, Color, Config, DUST_HOURS, HEIGHT, ICON_MARGIN, MAGNIFICATION, MIN_ICON, PinsOn,
     QUIET_SECONDS,
 };
 
@@ -31,6 +32,7 @@ struct Widgets {
     height: (Retained<NSSlider>, Retained<NSTextField>),
     icon_size: (Retained<NSSlider>, Retained<NSTextField>),
     magnification: (Retained<NSSlider>, Retained<NSTextField>),
+    color: (Retained<NSSegmentedControl>, Retained<NSColorWell>),
     transparency: (Retained<NSSlider>, Retained<NSTextField>),
     rounding: (Retained<NSSlider>, Retained<NSTextField>),
     alignment: Retained<NSSegmentedControl>,
@@ -60,6 +62,15 @@ define_class!(
             }
         }
 
+        /// Picking a color is enough to use it.
+        #[unsafe(method(pickColor:))]
+        fn pick_color(&self, sender: Option<&AnyObject>) {
+            if let Some(widgets) = self.ivars().get() {
+                widgets.color.0.setSelectedSegment(CUSTOM);
+            }
+            self.changed(sel!(changed:), sender);
+        }
+
         #[unsafe(method(reset:))]
         fn reset(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = app::controller() {
@@ -86,6 +97,12 @@ define_class!(
     }
 );
 
+/// What "Custom" means until the user picks a color.
+const FIRST_COLOR: Color = Color { r: 0x1e, g: 0x5a, b: 0xa8 };
+
+/// The segment for a color of the user's own.
+const CUSTOM: isize = 1;
+
 impl Widgets {
     /// Copies what the user set into the config.
     fn read(&self, c: &mut Config) {
@@ -97,6 +114,10 @@ impl Widgets {
             c.icon_size = icon_size.round();
         }
         c.magnification = (self.magnification.0.doubleValue() * 10.0).round() / 10.0;
+        c.color = match self.color.0.selectedSegment() {
+            CUSTOM => shown_color(&self.color.1),
+            _ => None,
+        };
         c.transparency = self.transparency.0.doubleValue().round();
         c.corner_rounding = self.rounding.0.doubleValue().round();
         c.dust_hours = self.dust.0.doubleValue().round();
@@ -128,6 +149,11 @@ impl Widgets {
             _ => "Off".to_owned(),
         };
         set(&self.magnification, c.magnification, magnification);
+        self.color.0.setSelectedSegment(if c.color.is_some() { CUSTOM } else { 0 });
+        // Setting the color that is being picked would disturb the color panel.
+        if let Some(color) = c.color.filter(|c| shown_color(&self.color.1) != Some(*c)) {
+            self.color.1.setColor(&draw::color(color));
+        }
         set(&self.transparency, c.transparency, format!("{:.0}%", c.transparency));
         set(&self.rounding, c.corner_rounding, format!("{:.0}%", c.corner_rounding));
         let hours = match c.dust_hours {
@@ -152,6 +178,16 @@ impl Widgets {
             button.setTitle(if allowed { ns_string!("Allowed") } else { ns_string!("Allow…") });
         }
     }
+}
+
+fn shown_color(well: &NSColorWell) -> Option<Color> {
+    let color = well.color().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    let byte = |v: f64| (v * 255.0).round() as u8;
+    Some(Color {
+        r: byte(color.redComponent()),
+        g: byte(color.greenComponent()),
+        b: byte(color.blueComponent()),
+    })
 }
 
 fn is_on(button: &NSButton) -> bool {
@@ -180,6 +216,7 @@ impl SettingsWindow {
             height: builder.slider(HEIGHT),
             icon_size: builder.slider((MIN_ICON, HEIGHT.1 - ICON_MARGIN)),
             magnification: builder.slider(MAGNIFICATION),
+            color: (builder.segments(&["Automatic", "Custom"]), builder.color_well()),
             transparency: builder.slider((0.0, 100.0)),
             rounding: builder.slider((0.0, 100.0)),
             alignment: builder.segments(&["Left", "Center"]),
@@ -199,6 +236,7 @@ impl SettingsWindow {
             ("Bar height:", &w.height.0, Some(&w.height.1)),
             ("Icon size:", &w.icon_size.0, Some(&w.icon_size.1)),
             ("Magnification:", &w.magnification.0, Some(&w.magnification.1)),
+            ("Background color:", &w.color.0, Some(&w.color.1)),
             ("Background transparency:", &w.transparency.0, Some(&w.transparency.1)),
             ("Corner rounding:", &w.rounding.0, Some(&w.rounding.1)),
             ("Icon position:", &w.alignment, None),
@@ -212,7 +250,11 @@ impl SettingsWindow {
             ("Control other apps' windows:", &w.control, None),
             ("See window contents:", &w.previews, None),
         ]);
-        for first_of_group in [7, 9, 13] {
+        // The color well has no text, so it has no baseline to align.
+        let color_row = grid.rowAtIndex(3);
+        color_row.setRowAlignment(NSGridRowAlignment::None);
+        color_row.setYPlacement(NSGridCellPlacement::Center);
+        for first_of_group in [8, 10, 14] {
             grid.rowAtIndex(first_of_group).setTopPadding(14.0);
         }
 
@@ -271,6 +313,16 @@ impl SettingsWindow {
     }
 }
 
+impl Drop for SettingsWindow {
+    /// The color panel is of no use without the window.
+    fn drop(&mut self) {
+        let mtm = self.window.mtm();
+        if NSColorPanel::sharedColorPanelExists(mtm) {
+            NSColorPanel::sharedColorPanel(mtm).close();
+        }
+    }
+}
+
 struct Builder<'a> {
     mtm: MainThreadMarker,
     target: &'a Target,
@@ -311,6 +363,21 @@ impl Builder<'_> {
                 self.mtm,
             )
         }
+    }
+
+    fn color_well(&self) -> Retained<NSColorWell> {
+        let well = NSColorWell::colorWellWithStyle(NSColorWellStyle::Minimal, self.mtm);
+        // Transparency has a slider of its own.
+        well.setSupportsAlpha(false);
+        well.setColor(&draw::color(FIRST_COLOR));
+        well.setAccessibilityLabel(Some(ns_string!("Custom background color")));
+        unsafe {
+            well.setTarget(Some(self.target));
+            well.setAction(Some(sel!(pickColor:)));
+        }
+        well.widthAnchor().constraintEqualToConstant(44.0).setActive(true);
+        well.heightAnchor().constraintEqualToConstant(22.0).setActive(true);
+        well
     }
 
     fn checkbox(&self, title: &str, action: Sel) -> Retained<NSButton> {

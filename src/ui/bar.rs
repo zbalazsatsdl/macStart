@@ -66,6 +66,26 @@ fn opacity(config: &Config) -> f64 {
     1.0 - config.transparency / 100.0
 }
 
+/// What the shelf is filled with.
+fn background(config: &Config) -> Retained<NSColor> {
+    config.color.map_or_else(NSColor::windowBackgroundColor, draw::color)
+}
+
+/// For marks on the shelf. Labels go with the system's appearance, so they may
+/// not show on a color that hides most of the glass.
+fn ink(config: &Config) -> Retained<NSColor> {
+    match config.color {
+        Some(color) if opacity(config) >= 0.5 => {
+            if color.is_light() {
+                NSColor::blackColor()
+            } else {
+                NSColor::whiteColor()
+            }
+        }
+        _ => NSColor::labelColor(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Button(usize),
@@ -859,15 +879,16 @@ impl BarView {
     fn update_shelf(&self, layers: &BarLayers) {
         let v = self.ivars();
         let shelf = self.shelf();
-        let radius = corner_radius(&v.config.borrow());
+        let config = v.config.borrow();
+        let radius = corner_radius(&config);
         // The glass alone never gets solid, so a plain color fades in with it.
         // Clicks fall through wherever nothing at all is shown. That must not
         // happen on the shelf, nor between it and the edges of the screen.
-        let backing = |alpha| NSColor::windowBackgroundColor().colorWithAlphaComponent(alpha);
+        let backing = |alpha| background(&config).colorWithAlphaComponent(alpha);
         let width = self.bounds().size.width;
         let below = Rect::new(0.0, shelf.center().1, width, shelf.h / 2.0 + GAP);
         layers.below.fill(below, 0.0, &backing(BARELY));
-        layers.shelf.fill(shelf, radius, &backing(opacity(&v.config.borrow()).max(BARELY)));
+        layers.shelf.fill(shelf, radius, &backing(opacity(&config).max(BARELY)));
         // A dark and a light line, so that the shape shows on any background.
         let dark = NSColor::blackColor().colorWithAlphaComponent(0.18);
         layers.shelf.outline(shelf, radius, &dark);
@@ -882,7 +903,7 @@ impl BarView {
         }
         if v.hover.get() == Some(Hit::ShowDesktop) {
             let (x, y) = (shelf.right() - PADDING / 2.0 - 1.0, shelf.center().1 - 8.0);
-            let color = NSColor::labelColor().colorWithAlphaComponent(0.5);
+            let color = ink(&config).colorWithAlphaComponent(0.5);
             layers.desktop.fill(Rect::new(x, y, 1.0, 16.0), 0.0, &color);
         } else {
             layers.desktop.hide();
@@ -897,7 +918,8 @@ impl BarView {
         for (slice, frame) in frames {
             let layer = layers.slices.entry(slice.id).or_insert_with(|| Layer::on(&layers.root));
             let hovered = v.hover.get() == Some(Hit::Slice(slice.id));
-            let edge = if hovered { NSColor::controlAccentColor() } else { NSColor::labelColor() };
+            let edge =
+                if hovered { NSColor::controlAccentColor() } else { ink(&v.config.borrow()) };
             let edge = edge.colorWithAlphaComponent(if hovered { 1.0 } else { 0.25 });
             layer.outline(frame, 4.0, &edge);
             layer.opacity(if slice.stale { 0.35 } else { 1.0 });
@@ -924,7 +946,7 @@ impl BarView {
         let fade = 1.0 - (scale - 1.0) / (config.magnification - 1.0).max(0.01);
         let strength = (0.07 * level.hover + 0.10 * level.active) * fade.clamp(0.0, 1.0);
         if strength > 0.0 {
-            let label = NSColor::labelColor();
+            let label = ink(&config);
             layers.plate.fill(plate, 5.0, &label.colorWithAlphaComponent(strength));
             // A second plate peeks out behind apps with several windows.
             if item.windows.len() > 1 {

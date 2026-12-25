@@ -10,10 +10,17 @@ use objc2_app_kit::{
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 use super::icons;
+use crate::config::Color;
 use crate::geometry::Rect;
 
 pub fn ns(r: Rect) -> NSRect {
     NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.w, r.h))
+}
+
+/// A color from the settings.
+pub fn color(Color { r, g, b }: Color) -> Retained<NSColor> {
+    let [r, g, b] = [r, g, b].map(|v| f64::from(v) / 255.0);
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
 }
 
 pub fn fill(rect: Rect, radius: f64, color: &NSColor) {
