@@ -85,6 +85,7 @@ Right-click an app or an empty part of the bar and choose **MacStart Settings…
 | Setting | Default | Meaning |
 |---|---|---|
 | Bar height | 48 pt | 32 to 96; icons scale with it |
+| Gap to screen edges | 6 pt | below the bar and at its ends; 0 to 24 |
 | Icon size | 28 pt | at most 12 pt less than the height |
 | Magnification | 1.8× | how much icons grow under the pointer; 1 turns it off |
 | Background color | Automatic | follows the light or dark appearance, or a color of your own; lower the transparency to make it stronger |

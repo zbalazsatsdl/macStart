@@ -204,8 +204,6 @@ pub struct Ivars {
     animating: Cell<bool>,
 }
 
-/// Between the shelf and the edge of the screen.
-pub const GAP: f64 = 6.0;
 const DRAG_THRESHOLD: f64 = 6.0;
 /// How far above the bar an icon can be dragged before it is carried away.
 const LEASH: f64 = 16.0;
@@ -414,7 +412,7 @@ impl BarView {
         let frame = self.magnifier().settled(&self.resting_frames(), i)?;
         Some((
             items[i].clone(),
-            Rect { y: 0.0, h: v.config.borrow().height + GAP + self.overhang(), ..frame },
+            Rect { y: 0.0, h: v.config.borrow().height + self.gap() + self.overhang(), ..frame },
         ))
     }
 
@@ -475,16 +473,21 @@ impl BarView {
         self.convertPoint_fromView(event.locationInWindow(), None)
     }
 
+    /// Between the shelf and the edges of the screen.
+    fn gap(&self) -> f64 {
+        self.ivars().config.borrow().gap
+    }
+
     /// The top edge of the glass. Above it there are only magnified icons.
     fn shelf_top(&self) -> f64 {
-        self.bounds().size.height - GAP - self.ivars().config.borrow().height
+        self.bounds().size.height - self.gap() - self.ivars().config.borrow().height
     }
 
     /// The rounded piece of glass that holds the buttons. Unlike the Dock, it
     /// spans the monitor.
     fn shelf(&self) -> Rect {
-        let width = self.bounds().size.width - 2.0 * GAP;
-        Rect::new(GAP, self.shelf_top(), width, self.ivars().config.borrow().height)
+        let width = self.bounds().size.width - 2.0 * self.gap();
+        Rect::new(self.gap(), self.shelf_top(), width, self.ivars().config.borrow().height)
     }
 
     /// Updates the view and puts the glass under it in place.
@@ -518,14 +521,14 @@ impl BarView {
     /// The gap below the shelf belongs to the panel, so that buttons also react
     /// at the very edge of the screen.
     pub fn wanted_height(&self) -> f64 {
-        self.ivars().config.borrow().height + GAP + self.ivars().room.get()
+        self.ivars().config.borrow().height + self.gap() + self.ivars().room.get()
     }
 
     fn magnifier(&self) -> Magnifier {
         let scale = self.ivars().config.borrow().magnification;
-        let mut magnifier = Magnifier::new(scale, self.bounds().size.width - 2.0 * GAP);
-        magnifier.limits.0 += GAP;
-        magnifier.limits.1 += GAP;
+        let mut magnifier = Magnifier::new(scale, self.bounds().size.width - 2.0 * self.gap());
+        magnifier.limits.0 += self.gap();
+        magnifier.limits.1 += self.gap();
         if let Some((_, first)) = self.slice_frames().first() {
             magnifier.limits.1 = magnifier.limits.1.min(first.x - PADDING / 2.0);
         }
@@ -537,11 +540,11 @@ impl BarView {
         const SPACING: f64 = 16.0;
         let config = self.ivars().config.borrow();
         let count = self.ivars().items.borrow().len();
-        let max_width = self.bounds().size.width - 2.0 * GAP;
+        let max_width = self.bounds().size.width - 2.0 * self.gap();
         let button = config.icon_size + SPACING;
         button_frames(count, button, max_width, config.height, config.alignment)
             .into_iter()
-            .map(|f| Rect { x: f.x + GAP, y: self.shelf_top(), ..f })
+            .map(|f| Rect { x: f.x + self.gap(), y: self.shelf_top(), ..f })
             .collect()
     }
 
@@ -886,7 +889,7 @@ impl BarView {
         // happen on the shelf, nor between it and the edges of the screen.
         let backing = |alpha| background(&config).colorWithAlphaComponent(alpha);
         let width = self.bounds().size.width;
-        let below = Rect::new(0.0, shelf.center().1, width, shelf.h / 2.0 + GAP);
+        let below = Rect::new(0.0, shelf.center().1, width, shelf.h / 2.0 + self.gap());
         layers.below.fill(below, 0.0, &backing(BARELY));
         layers.shelf.fill(shelf, radius, &backing(opacity(&config).max(BARELY)));
         // A dark and a light line, so that the shape shows on any background.

@@ -58,6 +58,8 @@ impl TryFrom<String> for Color {
 
 /// Smallest and largest bar height.
 pub const HEIGHT: (f64, f64) = (32.0, 96.0);
+/// Largest gap between the bar and the edges of the screen.
+pub const GAP: f64 = 24.0;
 pub const MAGNIFICATION: (f64, f64) = (1.0, 3.0);
 pub const DUST_HOURS: f64 = 12.0;
 pub const QUIET_SECONDS: (f64, f64) = (3.0, 60.0);
@@ -79,6 +81,8 @@ pub struct Config {
     pub pins_on: PinsOn,
     /// Bar height in points.
     pub height: f64,
+    /// Between the bar and the edges of the screen, in points.
+    pub gap: f64,
     /// Icon size in points.
     pub icon_size: f64,
     /// How much icons grow under the pointer. 1 turns magnification off.
@@ -109,6 +113,7 @@ impl Default for Config {
             alignment: Alignment::Center,
             pins_on: PinsOn::AllMonitors,
             height: 48.0,
+            gap: 6.0,
             icon_size: 28.0,
             magnification: 1.8,
             color: None,
@@ -169,6 +174,7 @@ impl Config {
         let default = Self::default();
         let or = |v: f64, default: f64| if v.is_finite() { v } else { default };
         self.height = or(self.height, default.height).clamp(HEIGHT.0, HEIGHT.1);
+        self.gap = or(self.gap, default.gap).clamp(0.0, GAP);
         self.magnification =
             or(self.magnification, default.magnification).clamp(MAGNIFICATION.0, MAGNIFICATION.1);
         self.transparency = or(self.transparency, default.transparency).clamp(0.0, 100.0);
@@ -190,6 +196,7 @@ impl Config {
         let default = Self::default();
         self.alignment = default.alignment;
         self.height = default.height;
+        self.gap = default.gap;
         self.icon_size = default.icon_size;
         self.magnification = default.magnification;
         self.color = default.color;
@@ -268,14 +275,17 @@ mod tests {
         assert_eq!(c.icon_size, 28.0);
         (c.transparency, c.alignment) = (400.0, Alignment::Left);
         c.corner_rounding = -5.0;
+        c.gap = 1000.0;
         c.color = Some(Color { r: 255, g: 0, b: 0 });
         (c.dust_hours, c.quiet_seconds) = (-1.0, 0.0);
         c.sanitize();
         assert_eq!((c.transparency, c.corner_rounding), (100.0, 0.0));
+        assert_eq!(c.gap, GAP);
         assert_eq!((c.dust_hours, c.quiet_seconds), (0.0, 3.0));
         c.reset_appearance();
         assert_eq!((c.transparency, c.alignment), (80.0, Alignment::Center));
         assert_eq!((c.corner_rounding, c.color), (70.0, None));
+        assert_eq!(c.gap, 6.0);
         assert!(c.hide_system_dock && c.pins.is_some());
     }
 

@@ -45,7 +45,7 @@ use crate::platform::worker::{self, Move, Observation, Report, Request, WindowAc
 use crate::platform::{ax, dock, window_server};
 use crate::rewind::{self, History, Session};
 use crate::slices::Slice;
-use crate::ui::bar::{Bar, BarView, GAP};
+use crate::ui::bar::{Bar, BarView};
 use crate::ui::flyout::{Flyout, PREVIEW};
 use crate::ui::ghost::Ghost;
 use crate::ui::icons;
@@ -626,7 +626,7 @@ impl Controller {
                 .map(|(display, screen)| ReservedStrip {
                     display: display.bounds,
                     // Leave the same gap above the bar as below it.
-                    bar: quartz(bar_frame(screen, config.height + 2.0 * GAP), primary),
+                    bar: quartz(bar_frame(screen, config.height + 2.0 * config.gap), primary),
                 })
                 .collect();
         }
@@ -638,7 +638,10 @@ impl Controller {
         let screens = screens(self.mtm);
         let primary = screens.first()?.0.bounds.h;
         let (_, screen) = screens.into_iter().find(|(d, _)| d.id == display)?;
-        let height = self.config.borrow().height + 2.0 * GAP;
+        let height = {
+            let config = self.config.borrow();
+            config.height + 2.0 * config.gap
+        };
         let bar = quartz(bar_frame(&screen, height), primary);
         let usable = quartz(screen.visibleFrame(), primary);
         Some(Rect { h: bar.y - usable.y, ..usable })
@@ -647,7 +650,8 @@ impl Controller {
     /// The bar's shelf and the gap below it, in AppKit screen coordinates.
     pub fn bar_rect(&self, display: DisplayId) -> Option<NSRect> {
         let (_, screen) = screens(self.mtm).into_iter().find(|(d, _)| d.id == display)?;
-        Some(bar_frame(&screen, self.config.borrow().height + GAP))
+        let config = self.config.borrow();
+        Some(bar_frame(&screen, config.height + config.gap))
     }
 
     /// The monitor at a point in AppKit screen coordinates.

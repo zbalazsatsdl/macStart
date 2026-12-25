@@ -16,8 +16,8 @@ use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_
 use super::draw;
 use crate::app;
 use crate::config::{
-    Alignment, Color, Config, DUST_HOURS, HEIGHT, ICON_MARGIN, MAGNIFICATION, MIN_ICON, PinsOn,
-    QUIET_SECONDS,
+    Alignment, Color, Config, DUST_HOURS, GAP, HEIGHT, ICON_MARGIN, MAGNIFICATION, MIN_ICON,
+    PinsOn, QUIET_SECONDS,
 };
 
 /// What the window shows that is not in the settings file.
@@ -30,6 +30,7 @@ pub struct Status {
 
 struct Widgets {
     height: (Retained<NSSlider>, Retained<NSTextField>),
+    gap: (Retained<NSSlider>, Retained<NSTextField>),
     icon_size: (Retained<NSSlider>, Retained<NSTextField>),
     magnification: (Retained<NSSlider>, Retained<NSTextField>),
     color: (Retained<NSSegmentedControl>, Retained<NSColorWell>),
@@ -113,6 +114,7 @@ impl Widgets {
         } else if icon_size != c.icon_size {
             c.icon_size = icon_size.round();
         }
+        c.gap = self.gap.0.doubleValue().round();
         c.magnification = (self.magnification.0.doubleValue() * 10.0).round() / 10.0;
         c.color = match self.color.0.selectedSegment() {
             CUSTOM => shown_color(&self.color.1),
@@ -142,6 +144,7 @@ impl Widgets {
             label.setStringValue(&NSString::from_str(&text));
         };
         set(&self.height, c.height, format!("{:.0} pt", c.height));
+        set(&self.gap, c.gap, format!("{:.0} pt", c.gap));
         self.icon_size.0.setMaxValue(c.height - ICON_MARGIN);
         set(&self.icon_size, c.icon_size, format!("{:.0} pt", c.icon_size));
         let magnification = match c.magnification {
@@ -214,6 +217,7 @@ impl SettingsWindow {
 
         let widgets = Widgets {
             height: builder.slider(HEIGHT),
+            gap: builder.slider((0.0, GAP)),
             icon_size: builder.slider((MIN_ICON, HEIGHT.1 - ICON_MARGIN)),
             magnification: builder.slider(MAGNIFICATION),
             color: (builder.segments(&["Automatic", "Custom"]), builder.color_well()),
@@ -234,6 +238,7 @@ impl SettingsWindow {
         let w = &widgets;
         let grid = builder.grid(&[
             ("Bar height:", &w.height.0, Some(&w.height.1)),
+            ("Gap to screen edges:", &w.gap.0, Some(&w.gap.1)),
             ("Icon size:", &w.icon_size.0, Some(&w.icon_size.1)),
             ("Magnification:", &w.magnification.0, Some(&w.magnification.1)),
             ("Background color:", &w.color.0, Some(&w.color.1)),
@@ -251,10 +256,10 @@ impl SettingsWindow {
             ("See window contents:", &w.previews, None),
         ]);
         // The color well has no text, so it has no baseline to align.
-        let color_row = grid.rowAtIndex(3);
+        let color_row = grid.rowAtIndex(4);
         color_row.setRowAlignment(NSGridRowAlignment::None);
         color_row.setYPlacement(NSGridCellPlacement::Center);
-        for first_of_group in [8, 10, 14] {
+        for first_of_group in [9, 11, 15] {
             grid.rowAtIndex(first_of_group).setTopPadding(14.0);
         }
 
