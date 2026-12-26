@@ -21,7 +21,7 @@ While Accessibility is missing, a warning sign shows in the bar. Click it to ope
 
 | Permission | Needed for | Without it |
 |---|---|---|
-| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; going back to earlier layouts | clicks act on whole apps, and which apps are minimized is a guess |
+| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; window jars; going back to earlier layouts | clicks act on whole apps, and which apps are minimized is a guess |
 | Automation of Finder (optional) | emptying the Trash | empty it in Finder |
 | Folders such as Downloads (optional) | listing what is new in them | they still open in Finder |
 | Screen Recording (optional) | live previews in the flyout; telling when a window is done; pinning pieces of windows | a list of windows |
@@ -43,10 +43,13 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 | Drop files on a folder or the Trash | moves them there; onto another volume they are copied, as in Finder |
 | Drag a pinned app | reorders the pins |
 | Drag an app to another monitor | moves its windows there |
+| Throw an app at another monitor | the same, without going all the way |
+| Click a jar | brings its windows back to where they were, or puts them away again |
+| Drag an app onto a jar | puts its windows from this monitor in the jar |
 | Scroll over an empty part of the bar | goes back to earlier window layouts |
 | Click a pinned piece of a window | shows that window |
 | Right-click an app, or a window above it | everything below for its windows, and pin or unpin, hide, close, quit |
-| Right-click an empty part of the bar, or the MacStart button | swap monitors, quit unused apps, add folders, show the Trash, MacStart settings, quit |
+| Right-click an empty part of the bar, or the MacStart button | put windows in a jar, swap monitors, quit unused apps, add folders, show the Trash, MacStart settings, quit |
 | Click the right end of the bar | shows the desktop |
 
 - The bar has the rounded corners of the Dock, but spans the whole monitor. A colored line marks the active app.
@@ -61,6 +64,20 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 ### Moving windows between monitors
 
 Drag an app's icon out of the bar and let go anywhere on another monitor. Its windows from this monitor move there and keep their place. **Swap Windows Between Monitors** trades everything that is visible on two monitors. If the monitors differ in size, windows keep their size where they can, and windows that fill one monitor fill the other. Full-screen windows stay where they are.
+
+Instead of dragging the icon all the way, you can throw it: pull it out of the bar and let go while the pointer moves fast towards the other monitor.
+
+### Window jars
+
+A jar puts a group of windows away into one icon, for example everything that belongs to a project. Choose **Put Windows in a Jar…** in the menu of the bar, give the jar a name and check the windows. They are minimized, and only the jar shows them. Click it, and they come back to where they were, on all monitors. Click it again to put them away; the jar then remembers their new places.
+
+- Jars show on every bar. Right-click one to take single windows out, rename it, or break it, which brings its windows back and removes the jar.
+- If an app was quit in the meantime, the jar opens it again and moves its windows into place. Which documents it shows is up to the app. A window that was closed while its app kept running does not come back.
+- Jars survive a restart. For that, the titles and places of their windows are in the settings file.
+
+### Heat and cobwebs
+
+The icon of an app glows when it keeps the processor busy: from 40% of a core, and the most at two and a half cores. Helper processes count for their app. Its menu shows the exact number. Icons that have nearly faded from disuse get cobwebs, which go away when you use the app.
 
 ### Tell me when it's done
 
@@ -108,6 +125,10 @@ Right-click an app or an empty part of the bar and choose **MacStart Settings…
 | Icon position | Center | or against the left edge |
 | Unused icons fade after | 4 h | they start to fade after a quarter of that; 0 is never |
 | Done when quiet for | 10 s | how long a watched window must not change; 3 to 60 |
+| Window jars | on | turning it off hides the jars but keeps them; their windows show as minimized |
+| Throw icons to other monitors | on | dragging them there always works |
+| Busy apps glow | on | |
+| Cobwebs on forgotten apps | on | needs a time after which unused icons fade |
 
 The window also has the pins, zoomed windows, macOS Dock, login and permission settings. Everything is stored in `~/Library/Application Support/MacStart/config.toml`.
 
@@ -119,13 +140,14 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `platform/worker.rs` | A thread that takes snapshots and acts on windows. Accessibility calls block until the other app answers, so they never run on the main thread. |
 | `platform/window_server.rs`, `platform/ax.rs` | The window list, Spaces and Accessibility. |
 | `platform/dock.rs`, `platform/files.rs`, `platform/thumbnails.rs` | The macOS Dock, folders and the Trash, and pictures of windows. |
-| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
+| `platform/cpu.rs` | How much processor time each process has used. |
+| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
 | `ui/` | The bar, flyout, menus and settings window, made with AppKit. |
 | `app.rs` | The controller that ties them together. |
 
 The window server tells MacStart when windows change, so it does nothing while nothing happens. It also looks at everything every 5 seconds, just to be safe. If those announcements are not available, it looks twice a second instead. Window titles are read again when the pointer comes to a bar, because nobody announces them. The bar is made of layers that the window server puts together, and icons are drawn once per size. The settings window, the flyout and the other panels only take memory while they are in use.
 
-A few functions are private to Apple: `_AXUIElementGetWindow`, `CGSCopySpacesForWindows`, `CGSCopyManagedDisplaySpaces` (with `CGSMainConnectionID`), `SLSRegisterConnectionNotifyProc` and `SLSRequestNotificationsForWindows` (with `SLSMainConnectionID`), and `CoreDockSendNotification`. They are looked up at run time, and MacStart does without them if they disappear. They rule out the App Store.
+A few functions are private to Apple: `_AXUIElementGetWindow`, `CGSCopySpacesForWindows`, `CGSCopyManagedDisplaySpaces` (with `CGSMainConnectionID`), `SLSRegisterConnectionNotifyProc` and `SLSRequestNotificationsForWindows` (with `SLSMainConnectionID`), `responsibility_get_pid_responsible_for_pid`, and `CoreDockSendNotification`. They are looked up at run time, and MacStart does without them if they disappear. They rule out the App Store.
 
 ```sh
 cargo test

@@ -15,23 +15,29 @@ use crate::app;
 use crate::config::Config;
 use crate::layout::{Item, Kind, furnish, items_for, shows_pins};
 use crate::model::{Display, Snapshot};
-use crate::places;
 use crate::platform::dock;
 use crate::platform::worker::Worker;
 use crate::ui::bar::BarView;
 use crate::ui::flyout::FlyoutView;
+use crate::{jars, places};
 
 fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Vec<Item>)>) {
     let config = Config::load(&Config::path());
     let pins = app::resolve_pins(&config.pins.clone().unwrap_or_else(dock::pinned_apps));
-    let snapshot = Worker::new().snapshot(app::observe());
+    let mut snapshot = Worker::new().snapshot(app::observe());
     let displays = app::displays(mtm);
-    let places = places::resolve(&config);
+    let mut places = places::resolve(&config);
+    let mut jars = vec![];
+    if config.window_jars {
+        snapshot.jarred = jars::put_away(&config.jars, &snapshot);
+        jars = jars::items(&config.jars);
+    }
+    places.splice(0..0, jars.iter().cloned());
     let bars = displays
         .iter()
         .map(|d| {
             let apps = items_for(d, &displays, &snapshot, &pins, config.pins_on);
-            let places = if shows_pins(d, config.pins_on) { &places[..] } else { &[] };
+            let places = if shows_pins(d, config.pins_on) { &places } else { &jars };
             let warn = config.warn_accessibility && !snapshot.ax_trusted;
             (d.clone(), furnish(apps, warn, places))
         })
@@ -51,6 +57,7 @@ pub fn dump(mtm: MainThreadMarker) {
                 i if i.kind == Kind::Launcher => "launcher",
                 i if i.kind == Kind::Warning => "warning",
                 i if i.kind == Kind::Folder => "folder",
+                i if matches!(i.kind, Kind::Jar { .. }) => "jar",
                 i if i.kind == (Kind::Trash { full: true }) => "full",
                 i if i.kind == (Kind::Trash { full: false }) => "empty",
                 i if i.minimized => "minimized",

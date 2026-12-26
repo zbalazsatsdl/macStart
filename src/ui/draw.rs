@@ -7,6 +7,7 @@ use objc2_app_kit::{
     NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLineBreakMode,
     NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStringDrawing, NSTextAlignment,
 };
+use objc2_core_graphics::CGContext;
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
 
 use super::icons;
@@ -35,10 +36,31 @@ pub fn outline(rect: Rect, radius: f64, color: &NSColor) {
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(line, radius, radius).stroke();
 }
 
+/// Draws a line around `rect`, half of it outside.
+pub fn ring(rect: Rect, radius: f64, width: f64, color: &NSColor) {
+    color.setStroke();
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ns(rect), radius, radius);
+    path.setLineWidth(width);
+    path.stroke();
+}
+
 /// Runs `f`, and shows only what it draws inside of `rect`.
 pub fn clipped(rect: Rect, radius: f64, f: impl FnOnce()) {
     NSGraphicsContext::saveGraphicsState_class();
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ns(rect), radius, radius).addClip();
+    f();
+    NSGraphicsContext::restoreGraphicsState_class();
+}
+
+/// Runs `f`, and turns what it draws counterclockwise around a point.
+pub fn tilted(degrees: f64, (x, y): (f64, f64), f: impl FnOnce()) {
+    let Some(context) = NSGraphicsContext::currentContext() else { return };
+    let context = context.CGContext();
+    NSGraphicsContext::saveGraphicsState_class();
+    CGContext::translate_ctm(Some(&context), x, y);
+    // The y axis points down here.
+    CGContext::rotate_ctm(Some(&context), -degrees.to_radians());
+    CGContext::translate_ctm(Some(&context), -x, -y);
     f();
     NSGraphicsContext::restoreGraphicsState_class();
 }

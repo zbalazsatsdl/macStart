@@ -12,6 +12,11 @@ pub enum Kind {
     Launcher,
     /// Something is wrong, and a click helps.
     Warning,
+    /// A group of windows, by its number.
+    Jar {
+        id: u64,
+        open: bool,
+    },
     Folder,
     Trash {
         full: bool,
@@ -49,6 +54,10 @@ pub struct Item {
     pub done: bool,
     /// The app is starting.
     pub launching: bool,
+    /// How busy the app keeps the processor, from 0 to 1.
+    pub heat: f64,
+    /// The paths of the apps in a jar.
+    pub contents: Vec<String>,
 }
 
 impl Item {
@@ -70,6 +79,8 @@ impl Item {
             watched: false,
             done: false,
             launching: false,
+            heat: 0.0,
+            contents: vec![],
         }
     }
 
@@ -85,6 +96,11 @@ impl Item {
     pub fn warning() -> Self {
         let name = "MacStart needs the Accessibility permission. Click to allow it.";
         Self::special(Kind::Warning, "macstart warning".to_owned(), name, None)
+    }
+
+    pub fn jar(id: u64, open: bool, name: &str, contents: Vec<String>) -> Self {
+        let kind = Kind::Jar { id, open };
+        Self { contents, ..Self::special(kind, format!("jar {id}"), name, None) }
     }
 
     pub fn folder(path: &str, name: &str) -> Self {
@@ -175,6 +191,9 @@ pub fn items_for(
         let mut anywhere = false;
         for w in snapshot.windows.iter().filter(|w| item.pids.contains(&w.pid)) {
             anywhere = true;
+            if w.minimized && snapshot.jarred.contains(&w.id) {
+                continue;
+            }
             if display_of(&w.bounds, displays) == Some(display.id) {
                 if w.minimized {
                     put_away.push(w.clone());
@@ -211,10 +230,10 @@ pub fn items_for(
 }
 
 /// The buttons that have a separator in front of them: the first minimized one,
-/// and the first of the folders and the Trash.
+/// and the first of the jars, the folders and the Trash.
 pub fn splits(items: &[Item]) -> Vec<usize> {
     let section = |item: &Item| match item.kind {
-        Kind::Folder | Kind::Trash { .. } => 2,
+        Kind::Jar { .. } | Kind::Folder | Kind::Trash { .. } => 2,
         _ => i32::from(item.minimized),
     };
     (1..items.len()).filter(|i| section(&items[*i]) != section(&items[i - 1])).collect()
@@ -583,6 +602,12 @@ mod tests {
         assert_eq!(click(&one[4], &s), Click::ChooseWindow);
         let two = items_for(&d[1], &d, &s, &[pin("pin")], PinsOn::PrimaryMonitor);
         assert_eq!(keys(&two), ["gone"]);
+        // Windows in a jar only show there, and their app does not look windowless.
+        // A window that came out on its own shows again.
+        s.jarred = [1, 2, 3, 6].into();
+        let one = items_for(&d[0], &d, &s, &[pin("pin")], PinsOn::PrimaryMonitor);
+        assert_eq!(keys(&one), ["pin", "both", "both"]);
+        assert!(one[0].running() && !one[0].open);
         assert!(splits(&two).is_empty(), "nothing to separate from");
     }
 

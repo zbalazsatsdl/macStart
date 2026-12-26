@@ -146,7 +146,9 @@ impl BarLayers {
 struct ButtonLayers {
     back: Layer,
     plate: Layer,
+    glow: Layer,
     icon: Layer,
+    cobweb: Layer,
     disc: Layer,
     line: Layer,
     badge: Layer,
@@ -157,7 +159,9 @@ impl ButtonLayers {
         Self {
             back: Layer::on(root),
             plate: Layer::on(root),
+            glow: Layer::on(root),
             icon: Layer::on(root),
+            cobweb: Layer::on(root),
             disc: Layer::on(root),
             line: Layer::on(root),
             badge: Layer::on(root),
@@ -165,7 +169,16 @@ impl ButtonLayers {
     }
 
     fn order(&self, z: f64) {
-        for layer in [&self.back, &self.plate, &self.icon, &self.disc, &self.line, &self.badge] {
+        for layer in [
+            &self.back,
+            &self.plate,
+            &self.glow,
+            &self.icon,
+            &self.cobweb,
+            &self.disc,
+            &self.line,
+            &self.badge,
+        ] {
             layer.order(z);
         }
     }
@@ -803,14 +816,25 @@ impl BarView {
         self.window().map_or(p, |w| w.convertPointToScreen(p))
     }
 
-    /// Hands the icon to the controller while it is outside of the bar. Returns
-    /// whether it is.
+    /// The jar at a point: its button and its number.
+    fn jar_at(&self, p: NSPoint) -> Option<(Hit, u64)> {
+        let hit = self.hit(p)?;
+        let Hit::Button(i) = hit else { return None };
+        match self.ivars().items.borrow().get(i)?.kind {
+            Kind::Jar { id, .. } => Some((hit, id)),
+            _ => None,
+        }
+    }
+
+    /// Hands the icon to the controller while it is outside of the bar, or over a
+    /// jar. Returns whether it is.
     fn carry(&self, item: &Item, p: NSPoint) -> bool {
         let v = self.ivars();
         let Some(app) = app::controller() else { return false };
         let size = self.bounds().size;
         let near = Rect::new(0.0, self.shelf_top() - LEASH, size.width, size.height + LEASH);
-        let away = !near.contains(p.x, p.y) && app.can_carry(item);
+        let jar = self.jar_at(p).filter(|_| !item.windows.is_empty());
+        let away = jar.is_some() || (!near.contains(p.x, p.y) && app.can_carry(item));
         if away {
             app.carry(v.display, item, self.on_screen(p));
         } else if v.carrying.get() {
@@ -820,6 +844,9 @@ impl BarView {
             self.set_hover(None);
             self.refresh();
             self.animate();
+        }
+        if away {
+            self.set_hover(jar.map(|(hit, _)| hit));
         }
         away
     }
@@ -873,6 +900,11 @@ impl BarView {
                 _ => None,
             };
             let landed = match item {
+                Some(item) if let Some((_, jar)) = self.jar_at(p) => {
+                    app.stop_carrying();
+                    app.fill_jar(jar, &item.windows);
+                    true
+                }
                 Some(item) => app.drop_carried(v.display, &item, self.on_screen(p)),
                 None => {
                     app.stop_carrying();
@@ -1170,9 +1202,41 @@ impl BarView {
         // It should not jump then, but still look busy.
         let alpha = if item.launching && !motion { alpha * 0.5 } else { alpha };
         let normal = icon.w / scale;
-        if let Some(picture) = icons::picture(icon_of(item), normal * largest, density) {
+        let picture = match item.kind {
+            Kind::Jar { open, .. } => icons::jar(&item.contents, open, normal * largest, density),
+            _ => icons::picture(icon_of(item), normal * largest, density),
+        };
+        if let Some(picture) = picture {
             layers.icon.picture(icon.inset(shrink, shrink), &picture);
             layers.icon.opacity(alpha);
+        }
+
+        // A layer around or on the icon, whose size is given for a normal icon.
+        let decorate = |layer: &Layer, name: &str, frame: Rect, opacity: f64, draw: fn(Rect)| {
+            let size = frame.w / scale;
+            let name = format!("{name} {size:.1} {largest}");
+            match icons::stamp(name, density * largest, || (size, size), draw) {
+                Some((picture, _)) if opacity > 0.0 => {
+                    layer.picture(frame, &picture);
+                    layer.opacity(opacity);
+                }
+                _ => layer.hide(),
+            }
+        };
+        if item.heat > 0.0 {
+            let glow = icon.inset(-0.32 * icon.w, -0.32 * icon.h);
+            decorate(&layers.glow, "glow", glow, 0.25 + 0.75 * item.heat, icons::draw_glow);
+        } else {
+            layers.glow.hide();
+        }
+        // They come when the icon has nearly faded, and go like the dust.
+        let webs = if config.cobwebs { ((dust - 0.7) / 0.3).clamp(0.0, 1.0) } else { 0.0 };
+        if webs > 0.0 {
+            let (x, y) = (icon.x + icon.w * 0.09, icon.y + icon.h * 0.09);
+            let web = Rect::new(x, y, icon.w * 0.62, icon.h * 0.62);
+            decorate(&layers.cobweb, "cobweb", web, webs, icons::draw_cobweb);
+        } else {
+            layers.cobweb.hide();
         }
 
         let mark = if item.done {
@@ -1289,6 +1353,8 @@ fn icon_of(item: &Item) -> Option<&str> {
         Kind::App | Kind::Folder => item.path.as_deref(),
         Kind::Launcher => Some(icons::START),
         Kind::Warning => Some(icons::WARNING),
+        // Drawn from what is in it.
+        Kind::Jar { .. } => None,
         Kind::Trash { full: false } => Some(icons::TRASH),
         Kind::Trash { full: true } => Some(icons::FULL_TRASH),
     }

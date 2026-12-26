@@ -1,14 +1,38 @@
-//! Moving windows to another monitor: by dragging an icon there, or all of
-//! them at once.
+//! Moving windows to another monitor: by dragging or throwing an icon there, or
+//! all of them at once.
 
+use std::time::{Duration, Instant};
+
+use objc2_app_kit::NSWorkspace;
 use objc2_foundation::NSPoint;
 
-use crate::app::{self, Controller};
+use crate::app::{self, Controller, later};
 use crate::geometry::Rect;
 use crate::layout::{Item, display_of};
 use crate::model::{Display, DisplayId, Window};
 use crate::platform::ax;
 use crate::platform::worker::Move;
+
+/// An icon in the air.
+struct Throw {
+    item: Item,
+    /// From one monitor to the other.
+    between: (DisplayId, DisplayId),
+    /// From one point to the other.
+    path: ((f64, f64), (f64, f64)),
+    start: Instant,
+}
+
+impl Throw {
+    /// Where it is after a share of the flight. It slows down, and flies in an arc.
+    fn at(&self, share: f64) -> (f64, f64) {
+        const ARC: f64 = 70.0;
+        let ((x, y), (to_x, to_y)) = self.path;
+        let way = 1.0 - (1.0 - share).powi(2);
+        let rise = ARC * 4.0 * share * (1.0 - share);
+        (x + (to_x - x) * way, y + (to_y - y) * way + rise)
+    }
+}
 
 /// The frame for a window that moves from one monitor's usable area to
 /// another's.
@@ -51,6 +75,62 @@ fn moves<'a>(
     })
 }
 
+/// Where the pointer was, and when. In AppKit screen coordinates.
+pub type Trail = Vec<(Instant, NSPoint)>;
+
+/// Only the last moments before an icon is let go matter for a throw.
+const MOMENT: Duration = Duration::from_millis(90);
+/// A throw is at least this fast, in points per second.
+const FAST: f64 = 1100.0;
+const FLIGHT: Duration = Duration::from_millis(380);
+/// How far into the other monitor an icon flies.
+const DEPTH: f64 = 420.0;
+
+/// How fast the pointer was going, in points per second.
+fn velocity(trail: &Trail, now: Instant) -> (f64, f64) {
+    let mut recent = trail.iter().filter(|(t, _)| now - *t <= MOMENT);
+    let (Some((start, a)), Some((_, b))) = (recent.next(), recent.next_back()) else {
+        return (0.0, 0.0);
+    };
+    // Time that the pointer rested at the end counts, too.
+    let seconds = (now - *start).as_secs_f64().max(0.01);
+    ((b.x - a.x) / seconds, (b.y - a.y) / seconds)
+}
+
+/// The monitor that something thrown from `at` reaches first, and where it lands.
+fn target(
+    at: (f64, f64),
+    (vx, vy): (f64, f64),
+    monitors: &[(DisplayId, Rect)],
+) -> Option<(DisplayId, (f64, f64))> {
+    let speed = vx.hypot(vy);
+    if speed < FAST {
+        return None;
+    }
+    let (dx, dy) = (vx / speed, vy / speed);
+    // When the line is between two edges, as distances from the start.
+    let within = |start: f64, direction: f64, low: f64, high: f64| {
+        if direction.abs() < 1e-9 {
+            let inside = start >= low && start <= high;
+            return if inside { (f64::MIN, f64::MAX) } else { (f64::MAX, f64::MIN) };
+        }
+        let (a, b) = ((low - start) / direction, (high - start) / direction);
+        (a.min(b), a.max(b))
+    };
+    monitors
+        .iter()
+        .filter_map(|(id, r)| {
+            let (x, y) = (within(at.0, dx, r.x, r.right()), within(at.1, dy, r.y, r.bottom()));
+            let (enter, leave) = (x.0.max(y.0).max(0.0), x.1.min(y.1));
+            (enter < leave).then_some((*id, enter, leave))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, enter, leave)| {
+            let distance = enter + DEPTH.min((leave - enter) / 2.0);
+            (id, (at.0 + dx * distance, at.1 + dy * distance))
+        })
+}
+
 impl Controller {
     /// Whether an icon stands for something that can go to another monitor.
     pub fn can_carry(&self, item: &Item) -> bool {
@@ -66,6 +146,13 @@ impl Controller {
     /// coordinates.
     pub fn carry(&self, from: DisplayId, item: &Item, at: NSPoint) {
         self.close_flyout();
+        self.flight.set(self.flight.get() + 1);
+        {
+            let now = Instant::now();
+            let mut trail = self.trail.borrow_mut();
+            trail.retain(|(t, _)| now - *t <= MOMENT);
+            trail.push((now, at));
+        }
         self.ghost.get().show(item, at, self.config.borrow().icon_size * 1.3);
         let target = self.display_at(at).filter(|d| *d != from);
         for bar in self.bars() {
@@ -74,6 +161,7 @@ impl Controller {
     }
 
     pub fn stop_carrying(&self) {
+        self.trail.borrow_mut().clear();
         if let Some(ghost) = self.ghost.existing() {
             ghost.hide();
         }
@@ -82,16 +170,65 @@ impl Controller {
         }
     }
 
-    /// The icon was let go. Returns whether that was over another monitor.
+    /// The icon was let go. Returns whether that was over another monitor, or on
+    /// the way there.
     pub fn drop_carried(&self, from: DisplayId, item: &Item, at: NSPoint) -> bool {
+        let speed = velocity(&self.trail.borrow(), Instant::now());
         self.stop_carrying();
         match self.display_at(at) {
             Some(to) if to != from => {
                 self.move_windows(&item.windows, from, to);
-                true
+                return true;
             }
-            _ => false,
+            _ => {}
         }
+        if !self.config.borrow().throwing || !self.can_carry(item) {
+            return false;
+        }
+        let monitors: Vec<(DisplayId, Rect)> = self
+            .others(from)
+            .iter()
+            .map(|d| {
+                let r = self.appkit_rect(&d.bounds);
+                (d.id, Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height))
+            })
+            .collect();
+        let Some((to, (x, y))) = target((at.x, at.y), speed, &monitors) else { return false };
+        if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+            self.move_windows(&item.windows, from, to);
+            return true;
+        }
+        for bar in self.bars() {
+            bar.view.set_target(bar.display == to);
+        }
+        let flight = self.flight.get() + 1;
+        self.flight.set(flight);
+        let throw = Throw {
+            item: item.clone(),
+            between: (from, to),
+            path: ((at.x, at.y), (x, y)),
+            start: Instant::now(),
+        };
+        self.fly(flight, throw);
+        true
+    }
+
+    /// Shows the icon on its way, one frame after the other. The windows follow
+    /// when it has landed.
+    fn fly(&self, flight: u64, throw: Throw) {
+        let share = throw.start.elapsed().as_secs_f64() / FLIGHT.as_secs_f64();
+        let newer = self.flight.get() != flight;
+        if share >= 1.0 || newer {
+            if !newer {
+                self.stop_carrying();
+            }
+            self.move_windows(&throw.item.windows, throw.between.0, throw.between.1);
+            return;
+        }
+        let (x, y) = throw.at(share);
+        let size = self.config.borrow().icon_size * 1.3;
+        self.ghost.get().show(&throw.item, NSPoint::new(x, y), size);
+        later(Duration::from_millis(16), move |app| app.fly(flight, throw));
     }
 
     pub fn move_windows(&self, windows: &[Window], from: DisplayId, to: DisplayId) {
@@ -133,6 +270,31 @@ mod tests {
     use super::*;
 
     const LEFT: Rect = Rect::new(0.0, 30.0, 1920.0, 980.0);
+
+    #[test]
+    fn a_fast_throw_reaches_the_monitor_it_is_aimed_at() {
+        let monitors = [
+            (2, Rect::new(1920.0, 0.0, 1920.0, 1080.0)),
+            (3, Rect::new(3840.0, 0.0, 800.0, 600.0)),
+        ];
+        let from = (900.0, 100.0);
+        let (id, (x, y)) = target(from, (2000.0, 300.0), &monitors).unwrap();
+        assert_eq!(id, 2, "the nearer one");
+        assert!(monitors[0].1.contains(x, y), "{x} {y}");
+        assert_eq!(target(from, (500.0, 0.0), &monitors), None, "too slow");
+        assert_eq!(target(from, (-2000.0, 0.0), &monitors), None, "the wrong way");
+        assert_eq!(target(from, (0.0, 3000.0), &monitors), None, "past it");
+    }
+
+    #[test]
+    fn only_the_last_moment_counts_as_a_throw() {
+        let start = Instant::now();
+        let at = |ms, x| (start + Duration::from_millis(ms), NSPoint::new(x, 0.0));
+        let trail = vec![at(0, 0.0), at(200, 0.0), at(240, 80.0), at(280, 160.0)];
+        let (vx, _) = velocity(&trail, start + Duration::from_millis(280));
+        assert!((vx - 2000.0).abs() < 1.0, "{vx}");
+        assert_eq!(velocity(&trail, start + Duration::from_millis(900)), (0.0, 0.0));
+    }
 
     #[test]
     fn equal_monitors_keep_windows_exactly_in_place() {

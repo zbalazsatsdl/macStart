@@ -5,6 +5,8 @@ use std::{env, fs, io};
 
 use serde::{Deserialize, Serialize};
 
+use crate::jars::Jar;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Alignment {
@@ -105,6 +107,14 @@ pub struct Config {
     pub dust_hours: f64,
     /// A watched window is done after this many seconds without a change.
     pub quiet_seconds: f64,
+    /// Windows can be put in jars.
+    pub window_jars: bool,
+    /// Icons can be thrown to another monitor.
+    pub throwing: bool,
+    /// Icons of busy apps glow.
+    pub heat: bool,
+    /// Icons that have faded completely get cobwebs.
+    pub cobwebs: bool,
     /// Show the Trash next to the folders.
     pub trash: bool,
     /// Show a warning in the bar while the Accessibility permission is missing.
@@ -116,6 +126,8 @@ pub struct Config {
     /// copies them from the Dock.
     pub pins: Option<Vec<String>>,
     pub dock_backup: Option<DockBackup>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub jars: Vec<Jar>,
 }
 
 impl Default for Config {
@@ -136,11 +148,16 @@ impl Default for Config {
             hide_system_dock: false,
             dust_hours: 4.0,
             quiet_seconds: 10.0,
+            window_jars: true,
+            throwing: true,
+            heat: true,
+            cobwebs: true,
             trash: true,
             warn_accessibility: true,
             folders: None,
             pins: None,
             dock_backup: None,
+            jars: vec![],
         }
     }
 }
@@ -247,15 +264,33 @@ mod tests {
     #[test]
     fn round_trips() {
         let path = temp("roundtrip");
-        let config = Config {
+        let mut config = Config {
             pins: Some(vec!["com.apple.finder".into()]),
             dock_backup: Some(DockBackup { autohide: Some(false), autohide_delay: None }),
             alignment: Alignment::Left,
             color: Some(Color { r: 0x1e, g: 0x90, b: 0xff }),
             outline_color: Some(Color { r: 0xff, g: 0, b: 0 }),
             outline_opacity: 50.0,
+            jars: vec![Jar {
+                id: 1,
+                name: "Work".into(),
+                open: false,
+                windows: vec![crate::jars::Stored {
+                    key: "a".into(),
+                    name: "A".into(),
+                    path: None,
+                    title: Some("\"quoted\" — é".into()),
+                    pid: 1,
+                    window: 2,
+                    frame: crate::geometry::Rect::new(-1.5, 0.0, 10.0, 20.0),
+                }],
+            }],
             ..Default::default()
         };
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path), config);
+        // Nothing may end up in the table before it.
+        config.jars.clear();
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();

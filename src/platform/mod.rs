@@ -1,6 +1,7 @@
 //! Everything that talks to macOS about other applications.
 
 pub mod ax;
+pub mod cpu;
 pub mod dock;
 pub mod events;
 pub mod files;

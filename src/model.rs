@@ -38,6 +38,13 @@ pub struct RawWindow {
     pub space: SpaceState,
 }
 
+impl RawWindow {
+    /// Whether this can be a window that was not closed.
+    pub fn exists(&self) -> bool {
+        plausible(self) && self.space != SpaceState::Nowhere
+    }
+}
+
 /// Where a surface lives in Mission Control terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SpaceState {
@@ -91,6 +98,11 @@ pub struct Snapshot {
     /// Unread counts and the like, by application path.
     pub badges: HashMap<String, String>,
     pub ax_trusted: bool,
+    /// Windows that are in a jar. The worker does not know about those.
+    pub jarred: HashSet<WindowId>,
+    /// Everything that could be a window and was not closed. While an app is busy,
+    /// some of its windows can be missing above, but not here.
+    pub surfaces: HashSet<WindowId>,
 }
 
 const MIN_WIDTH: f64 = 100.0;

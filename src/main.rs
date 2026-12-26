@@ -6,6 +6,8 @@ mod config;
 mod debug;
 mod dust;
 mod geometry;
+mod heat;
+mod jars;
 mod launches;
 mod layout;
 mod model;

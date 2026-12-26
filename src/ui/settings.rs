@@ -45,6 +45,10 @@ struct Widgets {
     keep_clear: Retained<NSButton>,
     hide_dock: Retained<NSButton>,
     login: Retained<NSButton>,
+    jars: Retained<NSButton>,
+    throwing: Retained<NSButton>,
+    heat: Retained<NSButton>,
+    cobwebs: Retained<NSButton>,
     control: Retained<NSButton>,
     previews: Retained<NSButton>,
 }
@@ -143,6 +147,10 @@ impl Widgets {
         };
         c.keep_windows_clear = is_on(&self.keep_clear);
         c.hide_system_dock = is_on(&self.hide_dock);
+        c.window_jars = is_on(&self.jars);
+        c.throwing = is_on(&self.throwing);
+        c.heat = is_on(&self.heat);
+        c.cobwebs = is_on(&self.cobwebs);
     }
 
     fn show(&self, c: &Config, status: Status) {
@@ -186,6 +194,10 @@ impl Widgets {
         set_on(&self.pins_everywhere, c.pins_on == PinsOn::AllMonitors);
         set_on(&self.keep_clear, c.keep_windows_clear);
         set_on(&self.hide_dock, c.hide_system_dock);
+        set_on(&self.jars, c.window_jars);
+        set_on(&self.throwing, c.throwing);
+        set_on(&self.heat, c.heat);
+        set_on(&self.cobwebs, c.cobwebs);
         set_on(&self.login, status.starts_at_login);
         for (button, allowed) in [
             (&self.control, status.may_control_windows),
@@ -258,6 +270,10 @@ impl SettingsWindow {
             keep_clear: builder.checkbox("Keep zoomed windows above the bar", sel!(changed:)),
             hide_dock: builder.checkbox("Hide the macOS Dock", sel!(changed:)),
             login: builder.checkbox("Start at login", sel!(toggleLogin:)),
+            jars: builder.checkbox("Window jars", sel!(changed:)),
+            throwing: builder.checkbox("Throw icons to other monitors", sel!(changed:)),
+            heat: builder.checkbox("Busy apps glow", sel!(changed:)),
+            cobwebs: builder.checkbox("Cobwebs on forgotten apps", sel!(changed:)),
             control: builder.button("Allow…", sel!(allowControl:)),
             previews: builder.button("Allow…", sel!(allowPreviews:)),
         };
@@ -282,6 +298,10 @@ impl SettingsWindow {
             ("", &w.keep_clear, None),
             ("", &w.hide_dock, None),
             ("", &w.login, None),
+            ("Extras:", &w.jars, None),
+            ("", &w.throwing, None),
+            ("", &w.heat, None),
+            ("", &w.cobwebs, None),
             ("Control other apps' windows:", &w.control, None),
             ("See window contents:", &w.previews, None),
         ]);
@@ -291,7 +311,7 @@ impl SettingsWindow {
             color_row.setRowAlignment(NSGridRowAlignment::None);
             color_row.setYPlacement(NSGridCellPlacement::Center);
         }
-        for first_of_group in [11, 13, 17] {
+        for first_of_group in [11, 13, 17, 21] {
             grid.rowAtIndex(first_of_group).setTopPadding(14.0);
         }
 

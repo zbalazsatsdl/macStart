@@ -10,7 +10,7 @@ use objc2_app_kit::{NSControlStateValueOn, NSMenu, NSMenuItem, NSView, NSWorkspa
 use objc2_foundation::{NSFileManager, NSObject, NSPoint, NSSize, NSString};
 
 use crate::app;
-use crate::model::{DisplayId, Pid, Window};
+use crate::model::{DisplayId, Pid, Window, WindowId};
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -24,6 +24,12 @@ pub enum Action {
     Unpin(String),
     ShowInFinder(String),
     OpenFile(String),
+    NewJar(DisplayId, Vec<Window>),
+    FillJar(u64, Vec<Window>),
+    ToggleJar(u64),
+    TakeOut(u64, WindowId),
+    RenameJar(u64),
+    BreakJar(u64),
     AddFolder,
     RemoveFolder(String),
     ShowTrash(bool),

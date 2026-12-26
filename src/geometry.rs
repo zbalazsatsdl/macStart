@@ -1,7 +1,9 @@
 //! Plain rectangles in Quartz global coordinates: points, origin at the
 //! top-left of the primary display, y growing downwards.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,

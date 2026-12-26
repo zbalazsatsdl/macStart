@@ -12,15 +12,16 @@ use std::time::{Duration, Instant};
 use objc2::rc::Retained;
 use objc2::{AllocAnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSColor, NSColorSpace, NSDisplayGamut, NSGraphicsContext, NSImage, NSImageNameCaution,
-    NSImageNameTrashEmpty, NSImageNameTrashFull, NSImageSymbolConfiguration, NSScreen, NSWorkspace,
+    NSBezierPath, NSColor, NSColorSpace, NSDisplayGamut, NSGradient, NSGradientDrawingOptions,
+    NSGraphicsContext, NSImage, NSImageNameCaution, NSImageNameTrashEmpty, NSImageNameTrashFull,
+    NSImageSymbolConfiguration, NSScreen, NSWorkspace,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
     CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
-use objc2_foundation::{NSSize, NSString};
+use objc2_foundation::{NSPoint, NSSize, NSString};
 
 use super::draw;
 use crate::geometry::Rect;
@@ -115,6 +116,103 @@ fn start(all: Rect) {
     draw::fill(tile, tile.w * 0.226, &NSColor::blackColor());
     if let Some(logo) = symbol("apple.logo") {
         draw::image(&logo, all.inset(all.w * 0.15, all.h * 0.15), 1.0);
+    }
+}
+
+/// A jar with the icons of apps in it. The lid is lifted if it is open.
+pub fn jar(apps: &[String], open: bool, size: f64, density: f64) -> Option<Picture> {
+    let pixels = (size * density).ceil().max(1.0) as usize;
+    let key = (format!("macstart:jar {open} {}", apps.join("\n")), pixels);
+    if let Some(icon) = CACHE.with_borrow(|cache| cache.icons.get(&key).cloned()) {
+        return Some(icon);
+    }
+    let side = pixels as f64;
+    let icon = drawing((side, side), 1.0, |all| draw_jar(all.w, apps, open))?;
+    CACHE.with_borrow_mut(|cache| cache.icons.insert(key, icon.clone()));
+    Some(icon)
+}
+
+fn draw_jar(side: f64, apps: &[String], open: bool) {
+    let part = |x: f64, y: f64, w: f64, h: f64| Rect::new(x * side, y * side, w * side, h * side);
+    let color = |r, g, b, a| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a);
+    let body = part(0.16, 0.25, 0.68, 0.65);
+    draw::fill(body, 0.15 * side, &color(0.55, 0.78, 1.0, 0.28));
+    let places: &[(f64, f64, f64)] = match apps.len() {
+        0 => &[],
+        1 => &[(0.29, 0.38, 0.42)],
+        2 => &[(0.19, 0.50, 0.33), (0.48, 0.50, 0.33)],
+        3 => &[(0.34, 0.30, 0.31), (0.20, 0.56, 0.31), (0.49, 0.56, 0.31)],
+        _ => &[(0.21, 0.30, 0.30), (0.49, 0.30, 0.30), (0.21, 0.57, 0.30), (0.49, 0.57, 0.30)],
+    };
+    for (app, (x, y, size)) in apps.iter().zip(places) {
+        let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(app));
+        // While the windows are out, only a shadow of them is left.
+        draw::image(&icon, part(*x, *y, *size, *size), if open { 0.3 } else { 1.0 });
+    }
+    let line = 0.035 * side;
+    let glass = color(0.62, 0.82, 1.0, 0.95);
+    draw::ring(body.inset(line / 2.0, line / 2.0), 0.14 * side, line, &glass);
+    draw::fill(part(0.23, 0.36, 0.04, 0.26), 0.02 * side, &color(1.0, 1.0, 1.0, 0.55));
+    let lid = |w: f64| {
+        draw::fill(part(0.22, 0.12, w, 0.13), 0.045 * side, &color(0.80, 0.55, 0.30, 1.0));
+        draw::fill(part(0.22, 0.205, w, 0.03), 0.0, &color(0.60, 0.38, 0.18, 1.0));
+    };
+    if open {
+        // It still rests on the jar at its left end. A bit shorter looks turned away.
+        draw::tilted(9.0, (0.22 * side, 0.25 * side), || lid(0.50));
+    } else {
+        lid(0.56);
+    }
+}
+
+/// Threads that hang from the top left corner of a square.
+pub fn draw_cobweb(all: Rect) {
+    let side = all.w;
+    let at = |angle: f64, distance: f64| {
+        let angle = angle.to_radians();
+        NSPoint::new(all.x + angle.cos() * distance * side, all.y + angle.sin() * distance * side)
+    };
+    const THREADS: [(f64, f64); 5] =
+        [(0.0, 0.98), (24.0, 0.86), (46.0, 0.95), (68.0, 0.80), (90.0, 0.95)];
+    let path = NSBezierPath::bezierPath();
+    for (angle, length) in THREADS {
+        path.moveToPoint(at(angle, 0.0));
+        path.lineToPoint(at(angle, length));
+    }
+    for ring in [0.3, 0.52, 0.76] {
+        for pair in THREADS.windows(2) {
+            let (a, b) = (at(pair[0].0, ring * pair[0].1), at(pair[1].0, ring * pair[1].1));
+            // They sag towards the corner.
+            let sag = at((pair[0].0 + pair[1].0) / 2.0, ring * 0.72);
+            path.moveToPoint(a);
+            path.curveToPoint_controlPoint1_controlPoint2(b, sag, sag);
+        }
+    }
+    // Dark and light, so that it shows on every icon.
+    for (color, width) in [
+        (NSColor::blackColor().colorWithAlphaComponent(0.45), 0.07),
+        (NSColor::whiteColor().colorWithAlphaComponent(0.95), 0.03),
+    ] {
+        color.setStroke();
+        path.setLineWidth(width * side);
+        path.stroke();
+    }
+}
+
+/// A glow that is strongest in the middle and gone at the edges.
+pub fn draw_glow(all: Rect) {
+    let hot = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.42, 0.05, 1.0);
+    let cold = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.12, 0.0, 0.0);
+    let glow = NSGradient::initWithStartingColor_endingColor(NSGradient::alloc(), &hot, &cold);
+    let center = NSPoint::new(all.center().0, all.center().1);
+    if let Some(glow) = glow {
+        glow.drawFromCenter_radius_toCenter_radius_options(
+            center,
+            all.w * 0.26,
+            center,
+            all.w / 2.0,
+            NSGradientDrawingOptions::DrawsBeforeStartingLocation,
+        );
     }
 }
 

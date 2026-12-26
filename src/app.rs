@@ -34,9 +34,12 @@ use objc2_foundation::{
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+use crate::carry::Trail;
 use crate::config::Config;
 use crate::dust::{AWAY, Dust};
 use crate::geometry::Rect;
+use crate::heat::Heat;
+use crate::jars::{self, Awaited};
 use crate::launches::Launches;
 use crate::layout::{self, Click, Item, Kind, Pin, shows_pins};
 use crate::model::{App, Display, DisplayId, Pid, ReservedStrip, Snapshot, Window, WindowId};
@@ -133,6 +136,12 @@ pub struct Controller {
     ids: Cell<u64>,
 
     pub launches: RefCell<Launches>,
+    pub heat: RefCell<Heat>,
+    /// Windows of jars whose apps are being opened again.
+    pub awaited: RefCell<Vec<Awaited>>,
+    pub trail: RefCell<Trail>,
+    /// Goes up with every throw, and whenever an icon is picked up.
+    pub flight: Cell<u64>,
     pub ghost: Lazy<Ghost>,
     pub dust: RefCell<Dust>,
     pub history: RefCell<History>,
@@ -423,6 +432,10 @@ impl Controller {
             dusted: Cell::new(Instant::now()),
             ids: Cell::new(0),
             launches: RefCell::default(),
+            heat: RefCell::default(),
+            awaited: RefCell::default(),
+            trail: RefCell::default(),
+            flight: Cell::new(0),
             ghost: Lazy::new(mtm),
             dust: RefCell::default(),
             history: RefCell::default(),
@@ -515,6 +528,9 @@ impl Controller {
         self.remember_windows();
         self.settle_dust();
         self.check_trash();
+        if self.take_temperature() {
+            self.update_items();
+        }
         icons::clear_old();
         let gone = [self.flyout.tidy(), self.map.tidy(), self.picker.tidy(), self.ghost.tidy()];
         if gone.contains(&true) {
@@ -751,15 +767,22 @@ impl Controller {
 
     pub fn update_items(&self) {
         let displays = displays(self.mtm);
-        let snapshot = self.snapshot.borrow().clone();
+        let mut snapshot = self.snapshot.borrow().as_ref().clone();
         let pins = self.pins.borrow().clone();
-        let places = self.places.borrow().clone();
+        let mut places = self.places.borrow().clone();
+        let mut jars = vec![];
         let (pins_on, warn) = {
             let config = self.config.borrow();
+            if config.window_jars {
+                snapshot.jarred = jars::put_away(&config.jars, &snapshot);
+                jars = jars::items(&config.jars);
+            }
             // Nothing is known before the first look.
             let known = !snapshot.apps.is_empty();
             (config.pins_on, config.warn_accessibility && known && !snapshot.ax_trusted)
         };
+        // Jars can hold windows of all monitors, so every bar has them.
+        places.splice(0..0, jars.iter().cloned());
         for bar in self.bars() {
             let Some(display) = displays.iter().find(|d| d.id == bar.display) else { continue };
             if !bar.view.is_dragging() {
@@ -770,7 +793,7 @@ impl Controller {
                         self.mark(item, &snapshot);
                     }
                 }
-                let places = if shows_pins(display, pins_on) { &places[..] } else { &[] };
+                let places = if shows_pins(display, pins_on) { &places } else { &jars };
                 bar.view.set_items(layout::furnish(items, warn, places));
             }
         }
@@ -782,6 +805,7 @@ impl Controller {
 
     /// Adds what MacStart knows about an app beyond its windows.
     fn mark(&self, item: &mut Item, snapshot: &Snapshot) {
+        item.heat = if item.minimized { 0.0 } else { self.heat.borrow().of(&item.pids) };
         item.dust = self.dust.borrow().on(&item.key, self.config.borrow().dust_hours);
         let here = |id: WindowId| item.windows.iter().any(|w| w.id == id);
         item.watched = self.watches.borrow().iter().any(|w| here(w.window.id));
@@ -906,6 +930,7 @@ impl Controller {
             // Keys cannot be pressed without the permission.
             Kind::Launcher => self.open_file(APPS_LIST),
             Kind::Warning => self.allow_accessibility(),
+            Kind::Jar { id, .. } => self.toggle_jar(id),
             Kind::Folder => self.list_folder(display, item),
             Kind::Trash { .. } => self.open_trash(),
         }
@@ -913,7 +938,7 @@ impl Controller {
 
     /// Opens the list of apps that have the permission. The system's own dialog
     /// also puts MacStart on it.
-    fn allow_accessibility(&self) {
+    pub fn allow_accessibility(&self) {
         ax::request_trust();
         let page = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
         if let Some(url) = NSURL::URLWithString(&NSString::from_str(page)) {
@@ -1006,6 +1031,10 @@ impl Controller {
             n => Entry::new(format!("Quit {n} Unused Apps…"), Action::Sweep),
         });
         out.push(Entry::Separator);
+        if self.config.borrow().window_jars {
+            out.push(Entry::new("Put Windows in a Jar…", Action::NewJar(display, vec![])));
+            out.push(Entry::Separator);
+        }
         let trash = self.config.borrow().trash;
         out.push(Entry::new("Add Folder…", Action::AddFolder));
         out.push(Entry::checked("Show Trash", Action::ShowTrash(!trash), trash));
@@ -1021,6 +1050,7 @@ impl Controller {
         let path = item.path.clone().unwrap_or_default();
         let mut out = match item.kind {
             Kind::App | Kind::Launcher => vec![],
+            Kind::Jar { id, .. } => self.jar_menu(id),
             Kind::Warning => vec![
                 Entry::new("Allow Accessibility…", Action::AllowAccessibility),
                 Entry::new("Hide This Warning", Action::HideWarning),
@@ -1101,6 +1131,7 @@ impl Controller {
         if !out.is_empty() {
             out.push(Entry::Separator);
             out.extend(self.window_entries(&item.windows, display));
+            out.extend(self.jar_entry(&item.windows, display));
             out.push(Entry::Separator);
         }
         out.push(Entry::new(
@@ -1117,6 +1148,7 @@ impl Controller {
         }
         if item.running() {
             out.push(Entry::Separator);
+            out.extend(self.heat_note(item).map(Entry::Note));
             out.push(Entry::new("Hide", Action::Hide(item.pids.clone())));
             if !item.windows.is_empty() && self.snapshot.borrow().ax_trusted {
                 let title =
@@ -1145,6 +1177,12 @@ impl Controller {
                     .selectFile_inFileViewerRootedAtPath(Some(&NSString::from_str(&path)), root);
             }
             Action::OpenFile(path) => self.open_file(&path),
+            Action::NewJar(display, windows) => self.new_jar(display, &windows),
+            Action::FillJar(id, windows) => self.fill_jar(id, &windows),
+            Action::ToggleJar(id) => self.toggle_jar(id),
+            Action::TakeOut(id, window) => self.take_out(id, window),
+            Action::RenameJar(id) => self.rename_jar(id),
+            Action::BreakJar(id) => self.break_jar(id),
             Action::AddFolder => self.add_folder(),
             Action::RemoveFolder(path) => self.edit_folders(|f| f.retain(|p| *p != path)),
             Action::ShowTrash(show) => self.show_trash(show),
@@ -1182,7 +1220,7 @@ impl Controller {
 
     /// Launches the app, or does what clicking it in the Dock does if it is
     /// already running: bring it forward and have it open a window if needed.
-    fn open(&self, key: &str, path: Option<&str>) {
+    pub fn open(&self, key: &str, path: Option<&str>) {
         if let Some(path) = path.filter(|p| p.ends_with(".app")) {
             let config = NSWorkspaceOpenConfiguration::configuration();
             config.setActivates(true);
@@ -1238,7 +1276,7 @@ impl Controller {
         }
     }
 
-    fn act(&self, window: &Window, action: WindowAction) {
+    pub fn act(&self, window: &Window, action: WindowAction) {
         _ = self.worker.send(Request::Act { pid: window.pid, window: window.id, action });
         self.refresh();
     }
@@ -1324,6 +1362,7 @@ impl Controller {
             bar.view.configure(&self.config.borrow());
         }
         self.place_bars();
+        self.take_temperature();
         self.update_items();
         self.save_soon();
         let hide_dock = self.config.borrow().hide_system_dock;

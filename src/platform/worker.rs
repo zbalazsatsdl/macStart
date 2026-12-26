@@ -103,6 +103,8 @@ const REQUERY: Duration = Duration::from_secs(60);
 const BADGES: Duration = Duration::from_secs(4);
 /// After a change, ask again for this long: minimizing takes a moment.
 const SETTLE: Duration = Duration::from_millis(1500);
+/// An app that does not answer is asked again after this long, and then less often.
+const RETRY: Duration = Duration::from_secs(1);
 const BACK_OFF: Duration = Duration::from_secs(5);
 
 struct AppState {
@@ -112,6 +114,29 @@ struct AppState {
     retry_after: Option<Instant>,
     /// The last answer, or `None` if there never was one.
     windows: Option<Vec<AxWindow>>,
+}
+
+impl AppState {
+    /// Whether to ask the app now.
+    fn is_due(&self, now: Instant, thorough: bool) -> bool {
+        let fresh = !thorough && self.queried.is_some_and(|t| now - t < REQUERY);
+        let settled = now - self.changed > SETTLE;
+        !(fresh && settled) && self.retry_after.is_none_or(|t| now >= t)
+    }
+
+    /// The app did not answer. The previous answer stays, as a busy app has not lost
+    /// its windows, but it no longer counts as fresh.
+    fn unanswered(&mut self, now: Instant) {
+        let wait = if self.queried.take().is_some() { RETRY } else { BACK_OFF };
+        self.retry_after = Some(now + wait);
+    }
+
+    /// Takes note of what was just done to a window. Many apps do not answer while
+    /// their windows are on the way to the Dock or back.
+    fn expect(&mut self, window: WindowId, minimized: bool) {
+        let windows = self.windows.iter_mut().flatten();
+        windows.filter(|w| w.id == window).for_each(|w| w.minimized = minimized);
+    }
 }
 
 /// Remembers which frames were already corrected, so that an app which insists
@@ -239,6 +264,8 @@ impl Worker {
             focused,
             badges: self.badges.clone(),
             ax_trusted: trusted,
+            jarred: HashSet::new(),
+            surfaces: raw.iter().filter(|w| w.exists()).map(|w| w.id).collect(),
         }
     }
 
@@ -265,9 +292,7 @@ impl Worker {
             state.signature = signature;
             state.changed = now;
         }
-        let fresh = !thorough && state.queried.is_some_and(|t| now - t < REQUERY);
-        let settled = now - state.changed > SETTLE;
-        if (fresh && settled) || state.retry_after.is_some_and(|t| now < t) {
+        if !state.is_due(now, thorough) {
             return;
         }
         match Element::app(pid).windows() {
@@ -278,8 +303,7 @@ impl Worker {
                 self.elements.extend(infos.iter().map(|i| i.id).zip(elements));
                 state.windows = Some(infos);
             }
-            // Keep the previous answer: a busy app has not lost its windows.
-            Err(ax::Unresponsive) => state.retry_after = Some(now + BACK_OFF),
+            Err(ax::Unresponsive) => state.unanswered(now),
         }
     }
 
@@ -321,6 +345,9 @@ impl Worker {
             WindowAction::Minimize => _ = element.map(Element::minimize),
             WindowAction::Close => _ = element.map(Element::close),
         }
+        if element.is_some() && action != WindowAction::Close {
+            self.expect(pid, window, action == WindowAction::Minimize);
+        }
         self.look_again(pid);
     }
 
@@ -334,7 +361,14 @@ impl Worker {
         if m.minimized && !was_minimized {
             element.minimize();
         }
+        self.expect(m.pid, m.window, m.minimized);
         self.look_again(m.pid);
+    }
+
+    fn expect(&mut self, pid: Pid, window: WindowId, minimized: bool) {
+        if let Some(state) = self.apps.get_mut(&pid) {
+            state.expect(window, minimized);
+        }
     }
 
     /// Makes sure that the next refresh asks this app again.
@@ -349,6 +383,29 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_that_is_busy_minimizing_is_asked_again_soon() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let window = AxWindow { id: 1, title: "a".into(), minimized: false, standard: true };
+        let mut state = AppState {
+            signature: 0,
+            changed: at(0),
+            queried: Some(at(0)),
+            retry_after: None,
+            windows: Some(vec![window.clone(), AxWindow { id: 2, ..window }]),
+        };
+        state.expect(1, true);
+        let minimized: Vec<bool> = state.windows.iter().flatten().map(|w| w.minimized).collect();
+        assert_eq!(minimized, [true, false]);
+        state.unanswered(at(100));
+        assert!(!state.is_due(at(900), false));
+        assert!(state.is_due(at(5000), false), "the old answer is not fresh");
+        state.unanswered(at(5000));
+        assert!(!state.is_due(at(7000), true), "it gets more time now");
+        assert!(state.is_due(at(10_000), false));
+    }
 
     #[test]
     fn stubborn_windows_are_asked_once_but_zooming_again_counts() {
