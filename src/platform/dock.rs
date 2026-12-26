@@ -1,15 +1,18 @@
-//! The macOS Dock: reading its pinned apps, and keeping it out of the way.
+//! The macOS Dock: reading its pinned apps and folders, and keeping it out of the way.
 //!
 //! The Dock process also runs Mission Control and the app switcher, so it is
 //! never killed for good. It is told to auto-hide with a delay so long that it
 //! does not come back when the pointer touches the screen edge.
 
 use std::io;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUserDefaults, ns_string};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSNumber, NSString, NSURL, NSUserDefaults, ns_string,
+};
 
 use crate::config::DockBackup;
 
@@ -28,25 +31,50 @@ fn child(dict: &Dict, key: &NSString) -> Option<Retained<Dict>> {
     Some(unsafe { Retained::cast_unchecked(value) })
 }
 
+/// What the Dock knows about the things in one of its sections.
+fn tiles(section: &NSString) -> Vec<Retained<Dict>> {
+    let tiles = preferences()
+        .and_then(|p| p.objectForKey(section))
+        .and_then(|v| v.downcast::<NSArray>().ok());
+    let tiles = tiles.iter().flat_map(|t| t.iter()).filter_map(|tile| {
+        let tile = tile.downcast::<NSDictionary>().ok()?;
+        // SAFETY: as in `child`.
+        let tile: Retained<Dict> = unsafe { Retained::cast_unchecked(tile) };
+        child(&tile, ns_string!("tile-data"))
+    });
+    tiles.collect()
+}
+
+fn text(dict: &Dict, key: &NSString) -> Option<Retained<NSString>> {
+    dict.objectForKey(key)?.downcast::<NSString>().ok()
+}
+
 /// Bundle identifiers of the apps pinned to the Dock, Finder included.
 pub fn pinned_apps() -> Vec<String> {
     let mut pins = vec!["com.apple.finder".to_owned()];
-    let tiles = preferences()
-        .and_then(|p| p.objectForKey(ns_string!("persistent-apps")))
-        .and_then(|v| v.downcast::<NSArray>().ok());
-    for tile in tiles.iter().flat_map(|t| t.iter()) {
-        let Ok(tile) = tile.downcast::<NSDictionary>() else { continue };
-        // SAFETY: as in `child`.
-        let tile: Retained<Dict> = unsafe { Retained::cast_unchecked(tile) };
-        let id = child(&tile, ns_string!("tile-data"))
-            .and_then(|d| d.objectForKey(ns_string!("bundle-identifier")))
-            .and_then(|v| v.downcast::<NSString>().ok())
-            .map(|s| s.to_string());
+    for tile in tiles(ns_string!("persistent-apps")) {
+        let id = text(&tile, ns_string!("bundle-identifier")).map(|s| s.to_string());
         if let Some(id) = id.filter(|id| !pins.contains(id)) {
             pins.push(id);
         }
     }
     pins
+}
+
+/// Paths of the folders in the Dock.
+pub fn pinned_folders() -> Vec<String> {
+    let path = |tile: Retained<Dict>| {
+        let url = text(&*child(&tile, ns_string!("file-data"))?, ns_string!("_CFURLString"))?;
+        let url = NSURL::URLWithString(&url).filter(|u| u.isFileURL())?;
+        Some(url.path()?.to_string())
+    };
+    let mut out: Vec<String> = vec![];
+    for path in tiles(ns_string!("persistent-others")).into_iter().filter_map(path) {
+        if !out.contains(&path) && Path::new(&path).is_dir() {
+            out.push(path);
+        }
+    }
+    out
 }
 
 fn current() -> DockBackup {

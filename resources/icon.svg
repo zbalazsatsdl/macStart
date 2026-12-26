@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sky" x1="180" y1="100" x2="844" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8a5cff"/>
+      <stop offset="0.55" stop-color="#4a6cff"/>
+      <stop offset="1" stop-color="#12b5f5"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#sky)"/>
+  <!-- A bar whose middle icon is magnified, and is a start button. -->
+  <circle cx="262" cy="575" r="76" fill="#ffffff" fill-opacity="0.72"/>
+  <circle cx="762" cy="575" r="76" fill="#ffffff" fill-opacity="0.72"/>
+  <circle cx="512" cy="487" r="164" fill="#ffffff"/>
+  <path d="M474 417 L474 557 L590 487 Z" fill="#4a6cff" stroke="#4a6cff" stroke-width="34" stroke-linejoin="round"/>
+  <rect x="186" y="690" width="652" height="58" rx="29" fill="#ffffff"/>
+</svg>

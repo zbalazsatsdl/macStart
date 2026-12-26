@@ -2,18 +2,21 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 };
 use objc2_app_kit::{
-    NSColor, NSEvent, NSEventPhase, NSFont, NSGlassEffectView, NSPanel, NSTextAlignment,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
+    NSColor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventPhase, NSFont, NSGlassEffectView,
+    NSPanel, NSPasteboardTypeFileURL, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSURL};
 use objc2_quartz_core::CALayer;
 
 use super::icons::Picture;
@@ -22,8 +25,12 @@ use super::{Glass, draw, glass_panel, icons};
 use crate::app::{self, MenuFor};
 use crate::config::Config;
 use crate::geometry::Rect;
-use crate::layout::{Item, Magnifier, PADDING, button_frames, drop_index, slice_frames};
+use crate::layout::{
+    Item, Kind, Magnifier, PADDING, button_frames, drop_index, slice_frames, splits,
+};
 use crate::model::DisplayId;
+use crate::places::{self, Fate};
+use crate::platform::files;
 
 pub struct Bar {
     pub display: DisplayId,
@@ -90,6 +97,8 @@ fn ink(config: &Config) -> Retained<NSColor> {
 enum Hit {
     Button(usize),
     Slice(u64),
+    /// Between apps, minimized windows and folders.
+    Separator,
     ShowDesktop,
     Background,
 }
@@ -113,6 +122,7 @@ struct BarLayers {
     inner: Layer,
     target: Layer,
     desktop: Layer,
+    separators: Vec<Layer>,
     slices: HashMap<u64, Layer>,
     buttons: HashMap<String, ButtonLayers>,
 }
@@ -125,6 +135,7 @@ impl BarLayers {
             inner: Layer::on(&root),
             target: Layer::on(&root),
             desktop: Layer::on(&root),
+            separators: vec![],
             slices: HashMap::new(),
             buttons: HashMap::new(),
             root,
@@ -167,6 +178,44 @@ struct Drag {
     x: f64,
 }
 
+/// An icon jumps a few times when something is done, and all the time while its
+/// app is starting.
+#[derive(Clone, Copy)]
+struct Jump {
+    since: Instant,
+    launch: bool,
+    /// After how many seconds it stops, if that is known.
+    end: Option<f64>,
+}
+
+impl Jump {
+    fn new(launch: bool) -> Self {
+        Self { since: Instant::now(), launch, end: (!launch).then_some(JUMP_TIME) }
+    }
+
+    fn seconds(&self) -> f64 {
+        self.since.elapsed().as_secs_f64()
+    }
+
+    fn is_over(&self) -> bool {
+        self.end.is_some_and(|end| self.seconds() >= end)
+    }
+
+    /// Stops the next time the icon is down.
+    fn land(&mut self) {
+        self.end.get_or_insert((self.seconds() / BOUNCE_TIME).ceil() * BOUNCE_TIME);
+    }
+
+    /// From 0 to 1.
+    fn height(&self) -> f64 {
+        match self.seconds() {
+            _ if self.is_over() => 0.0,
+            s if self.launch => hop(s / BOUNCE_TIME),
+            s => jump(s),
+        }
+    }
+}
+
 /// Animated state of a button, from 0 to 1.
 #[derive(Clone, Copy, Default)]
 struct Levels {
@@ -193,8 +242,8 @@ pub struct Ivars {
     carrying: Cell<bool>,
     /// An icon from another monitor would land here.
     target: Cell<bool>,
-    /// Icons that jump, and since when.
-    jumps: RefCell<HashMap<String, Instant>>,
+    /// Icons that jump.
+    jumps: RefCell<HashMap<String, Jump>>,
     slices: RefCell<Vec<SliceView>>,
     pictures: RefCell<HashMap<u64, Picture>>,
     layers: RefCell<Option<BarLayers>>,
@@ -244,6 +293,26 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             self.point_at(Some(self.position(event)));
+        }
+
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.file_over(info)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.file_over(info)
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            self.point_at(None);
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            self.drop_files(info)
         }
 
         /// The monitor has another resolution now.
@@ -307,7 +376,7 @@ define_class!(
                     let item = self.ivars().items.borrow().get(i).cloned();
                     if let Some(item) = item {
                         let x = self.resting_frames()[i].center().0;
-                        app.show_menu(self, MenuFor::App(&item), x, y);
+                        app.show_menu(self, MenuFor::Item(&item), x, y);
                     }
                 }
                 Hit::Slice(id) => app.show_menu(self, MenuFor::Slice(id), p.x, y),
@@ -358,7 +427,82 @@ impl BarView {
         };
         this.addTrackingArea(&area);
         this.setWantsLayer(true);
+        // SAFETY: a constant string.
+        this.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         this
+    }
+
+    /// The place under dragged files, the files, and what a drop would do.
+    fn drop_target(
+        &self,
+        info: &ProtocolObject<dyn NSDraggingInfo>,
+    ) -> Option<(Item, Vec<PathBuf>, Fate, NSDragOperation)> {
+        let p = self.convertPoint_fromView(info.draggingLocation(), None);
+        let Some(Hit::Button(i)) = self.hit(p) else { return None };
+        let item = self.ivars().items.borrow().get(i)?.clone();
+        if !matches!(item.kind, Kind::Folder | Kind::Trash { .. }) {
+            return None;
+        }
+        // SAFETY: a constant string.
+        let kind = unsafe { NSPasteboardTypeFileURL };
+        let files: Vec<PathBuf> = info
+            .draggingPasteboard()
+            .pasteboardItems()?
+            .iter()
+            .filter_map(|i| {
+                // Finder hands out numbers instead of paths.
+                let url = NSURL::URLWithString(&*i.stringForType(kind)?)?.filePathURL()?;
+                Some(url.path()?.to_string().into())
+            })
+            .collect();
+        if files.is_empty() {
+            return None;
+        }
+        // The first of these that the other app allows.
+        let allowed = info.draggingSourceOperationMask();
+        let first = |of: &[NSDragOperation]| of.iter().copied().find(|o| allowed.contains(*o));
+        let trash = matches!(item.kind, Kind::Trash { .. });
+        let moving = first(if trash {
+            &[NSDragOperation::Delete, NSDragOperation::Move, NSDragOperation::Generic]
+        } else {
+            &[NSDragOperation::Move]
+        });
+        let copying = first(&[NSDragOperation::Copy]);
+        let folder = item.path.as_deref().map(Path::new);
+        let near = folder.is_some_and(|folder| files.iter().all(|f| files::same_volume(f, folder)));
+        let how = places::on_drop(item.kind, moving.is_some(), copying.is_some(), near)?;
+        let operation = if how == Fate::Copy { copying? } else { moving? };
+        Some((item, files, how, operation))
+    }
+
+    /// Files are being dragged over the bar.
+    fn file_over(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+        let target = self.drop_target(info);
+        let p = self.convertPoint_fromView(info.draggingLocation(), None);
+        self.point_at(target.is_some().then_some(p));
+        target.map_or(NSDragOperation::None, |(.., operation)| operation)
+    }
+
+    /// The files were let go. Returns whether they were taken.
+    fn drop_files(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+        let target = self.drop_target(info);
+        self.point_at(None);
+        let (Some((item, files, how, _)), Some(app)) = (target, app::controller()) else {
+            return false;
+        };
+        app.dropped(&item, files, how);
+        true
+    }
+
+    /// Where the menu of a button goes.
+    pub fn menu_point(&self, id: &str) -> Option<(f64, f64)> {
+        let i = self.ivars().items.borrow().iter().position(|i| i.id == id)?;
+        Some((self.resting_frames().get(i)?.center().0, self.shelf_top()))
+    }
+
+    /// Has the icons shrink back, as if the pointer had left.
+    pub fn calm(&self) {
+        self.point_at(None);
     }
 
     pub fn display(&self) -> DisplayId {
@@ -378,16 +522,22 @@ impl BarView {
             return;
         }
         // A press or drag refers to buttons by position.
-        let moved = !v.items.borrow().iter().map(|i| &i.key).eq(items.iter().map(|i| &i.key));
+        let moved = !v.items.borrow().iter().map(|i| &i.id).eq(items.iter().map(|i| &i.id));
         if moved && v.drag.borrow().is_none() {
             v.pressed.set(None);
         }
-        v.levels.borrow_mut().retain(|key, _| items.iter().any(|i| i.key == *key));
-        let was_done = |key: &str| v.items.borrow().iter().any(|i| i.key == key && i.done);
+        v.levels.borrow_mut().retain(|id, _| items.iter().any(|i| i.id == *id));
+        let was_done = |id: &str| v.items.borrow().iter().any(|i| i.id == id && i.done);
         let mut jumps = v.jumps.borrow_mut();
-        jumps.retain(|key, _| items.iter().any(|i| i.key == *key && i.done));
-        for item in items.iter().filter(|i| i.done && !was_done(&i.key)) {
-            jumps.insert(item.key.clone(), Instant::now());
+        jumps.retain(|id, j| items.iter().any(|i| i.id == *id && (i.done || j.launch)));
+        for item in &items {
+            if item.done && !was_done(&item.id) {
+                jumps.insert(item.id.clone(), Jump::new(false));
+            } else if item.launching {
+                jumps.entry(item.id.clone()).or_insert_with(|| Jump::new(true));
+            } else if let Some(jump) = jumps.get_mut(&item.id).filter(|j| j.launch) {
+                jump.land();
+            }
         }
         drop(jumps);
         v.items.replace(items);
@@ -403,12 +553,12 @@ impl BarView {
         self.animate();
     }
 
-    /// An app, and the space its button takes up while pointed at. The frame's
-    /// height is measured from the bottom of the bar.
-    pub fn button(&self, key: &str) -> Option<(Item, Rect)> {
+    /// The item with this id, and the space its button takes up while pointed at.
+    /// The frame's height is measured from the bottom of the bar.
+    pub fn button(&self, id: &str) -> Option<(Item, Rect)> {
         let v = self.ivars();
         let items = v.items.borrow();
-        let i = items.iter().position(|i| i.key == key)?;
+        let i = items.iter().position(|i| i.id == id)?;
         let frame = self.magnifier().settled(&self.resting_frames(), i)?;
         Some((
             items[i].clone(),
@@ -539,13 +689,20 @@ impl BarView {
         /// Between two icons.
         const SPACING: f64 = 16.0;
         let config = self.ivars().config.borrow();
-        let count = self.ivars().items.borrow().len();
+        let items = self.ivars().items.borrow();
         let max_width = self.bounds().size.width - 2.0 * self.gap();
         let button = config.icon_size + SPACING;
-        button_frames(count, button, max_width, config.height, config.alignment)
-            .into_iter()
-            .map(|f| Rect { x: f.x + self.gap(), y: self.shelf_top(), ..f })
-            .collect()
+        button_frames(
+            items.len(),
+            &splits(&items),
+            button,
+            max_width,
+            config.height,
+            config.alignment,
+        )
+        .into_iter()
+        .map(|f| Rect { x: f.x + self.gap(), y: self.shelf_top(), ..f })
+        .collect()
     }
 
     /// The buttons as they look right now.
@@ -576,6 +733,11 @@ impl BarView {
         if let Some(i) = button {
             return Some(Hit::Button(i));
         }
+        if let (Some(first), Some(last)) = (frames.first(), frames.last())
+            && (first.x..last.right()).contains(&p.x)
+        {
+            return Some(Hit::Separator);
+        }
         let slice = self.slice_frames().into_iter().find(|(_, f)| p.x >= f.x && p.x < f.right());
         Some(slice.map_or(Hit::Background, |(s, _)| Hit::Slice(s.id)))
     }
@@ -599,12 +761,12 @@ impl BarView {
         }
         self.setNeedsDisplay(true);
         self.animate();
-        let key = match hover {
-            Some(Hit::Button(i)) => v.items.borrow().get(i).map(|i| i.key.clone()),
+        let id = match hover {
+            Some(Hit::Button(i)) => v.items.borrow().get(i).map(|i| i.id.clone()),
             _ => None,
         };
         if let Some(app) = app::controller() {
-            app.hovered(v.display, key);
+            app.hovered(v.display, id);
         }
     }
 
@@ -612,7 +774,8 @@ impl BarView {
         let v = self.ivars();
         // The past should not fly by after the fingers have left the trackpad.
         let coasting = event.momentumPhase() != NSEventPhase::None;
-        if coasting || !matches!(self.hit(p), Some(Hit::Background | Hit::Slice(_))) {
+        let empty = matches!(self.hit(p), Some(Hit::Background | Hit::Separator | Hit::Slice(_)));
+        if coasting || !empty {
             return;
         }
         if event.phase() == NSEventPhase::Began {
@@ -672,7 +835,7 @@ impl BarView {
         let frames = self.resting_frames();
         let Some(frame) = frames.get(from).copied() else { return };
         if v.drag.borrow().is_none() {
-            let pinned = v.items.borrow().get(from).is_some_and(|i| i.pinned);
+            let pinned = v.items.borrow().get(from).is_some_and(Item::movable);
             if !pinned || (x - start).abs() < DRAG_THRESHOLD {
                 return;
             }
@@ -726,7 +889,7 @@ impl BarView {
         }
         if dragged {
             let order =
-                v.items.borrow().iter().filter(|i| i.pinned).map(|i| i.key.clone()).collect();
+                v.items.borrow().iter().filter(|i| i.movable()).map(|i| i.key.clone()).collect();
             app.reorder_pins(order);
             self.point_at(Some(p));
             self.animate();
@@ -744,7 +907,7 @@ impl BarView {
             }
             Hit::Slice(id) => app.slice_clicked(id),
             Hit::ShowDesktop => app.show_desktop(),
-            Hit::Background => {}
+            Hit::Separator | Hit::Background => {}
         }
     }
 
@@ -769,7 +932,7 @@ impl BarView {
                 moving = true;
             }
         };
-        let pointed_at = matches!(v.hover.get(), Some(Hit::Button(_)));
+        let pointed_at = matches!(v.hover.get(), Some(Hit::Button(_) | Hit::Separator));
         let magnify = v.config.borrow().magnification > 1.0 && pointed_at && !self.is_dragging();
         let mut zoom = v.zoom.get();
         step(&mut zoom, if magnify { 1.0 } else { 0.0 });
@@ -777,12 +940,12 @@ impl BarView {
         for (i, item) in v.items.borrow().iter().enumerate() {
             let hovered = v.hover.get() == Some(Hit::Button(i));
             let mut levels = v.levels.borrow_mut();
-            let level = levels.entry(item.key.clone()).or_default();
+            let level = levels.entry(item.id.clone()).or_default();
             step(&mut level.hover, if hovered { 1.0 } else { 0.0 });
             step(&mut level.active, active_target(item));
         }
         let mut jumps = v.jumps.borrow_mut();
-        jumps.retain(|_, since| !instant && since.elapsed().as_secs_f64() < JUMP_TIME);
+        jumps.retain(|_, jump| !instant && !jump.is_over());
         let jumping = !jumps.is_empty();
         drop(jumps);
         let magnified = if zoom > 0.0 { self.overhang() } else { 0.0 };
@@ -806,9 +969,9 @@ impl BarView {
     }
 
     /// How far above its place an icon is.
-    fn jump(&self, key: &str) -> f64 {
-        let since = self.ivars().jumps.borrow().get(key).copied();
-        since.map_or(0.0, |t| jump(t.elapsed().as_secs_f64()) * self.jump_height())
+    fn jump(&self, id: &str) -> f64 {
+        let jump = self.ivars().jumps.borrow().get(id).copied();
+        jump.map_or(0.0, |jump| jump.height() * self.jump_height())
     }
 
     /// Grows the panel upwards while icons are magnified or jump. The rest of the
@@ -831,7 +994,7 @@ impl BarView {
         v.pointer.set(pointer.unwrap_or(0.0));
         v.zoom.set(if pointer.is_some() { 1.0 } else { 0.0 });
         v.room.set(if pointer.is_some() { self.overhang() } else { 0.0 });
-        let resting = |i: &Item| (i.key.clone(), Levels { hover: 0.0, active: active_target(i) });
+        let resting = |i: &Item| (i.id.clone(), Levels { hover: 0.0, active: active_target(i) });
         let levels = v.items.borrow().iter().map(resting).collect();
         v.levels.replace(levels);
     }
@@ -848,20 +1011,21 @@ impl BarView {
             self.update_slices(layers);
 
             let items = v.items.borrow();
-            layers.buttons.retain(|key, _| items.iter().any(|i| i.key == *key));
+            layers.buttons.retain(|id, _| items.iter().any(|i| i.id == *id));
             let drag = v.drag.borrow();
             // While the icon is carried, its place in the bar stays visible.
             let drag = drag.as_ref().filter(|_| !v.carrying.get());
             let resting = self.resting_frames();
             let frames = self.frames();
+            self.update_separators(layers, &splits(&items), &frames);
             for (i, item) in items.iter().enumerate() {
                 let (Some(rest), Some(frame)) = (resting.get(i), frames.get(i)) else {
                     // There is no room for it.
-                    layers.buttons.remove(&item.key);
+                    layers.buttons.remove(&item.id);
                     continue;
                 };
                 let root = &layers.root;
-                let button = layers.buttons.entry(item.key.clone());
+                let button = layers.buttons.entry(item.id.clone());
                 let button = button.or_insert_with(|| ButtonLayers::new(root));
                 match drag.filter(|d| d.from == i) {
                     Some(d) => {
@@ -913,6 +1077,21 @@ impl BarView {
         }
     }
 
+    fn update_separators(&self, layers: &mut BarLayers, splits: &[usize], frames: &[Rect]) {
+        let shelf = self.shelf();
+        let color = ink(&self.ivars().config.borrow()).colorWithAlphaComponent(0.35);
+        layers.separators.resize_with(splits.len(), || Layer::on(&layers.root));
+        for (split, layer) in splits.iter().zip(&layers.separators) {
+            let (Some(left), Some(right)) = (frames.get(split - 1), frames.get(*split)) else {
+                // There is no room for the buttons behind it.
+                layer.hide();
+                continue;
+            };
+            let (x, h) = (f64::midpoint(left.right(), right.x), (shelf.h * 0.55).round());
+            layer.fill(Rect::new(x - 0.5, shelf.center().1 - h / 2.0, 1.0, h), 0.0, &color);
+        }
+    }
+
     fn update_slices(&self, layers: &mut BarLayers) {
         let v = self.ivars();
         let pictures = v.pictures.borrow();
@@ -943,7 +1122,7 @@ impl BarView {
     ) {
         let v = self.ivars();
         let config = v.config.borrow();
-        let level = v.levels.borrow().get(&item.key).copied().unwrap_or_default();
+        let level = v.levels.borrow().get(&item.id).copied().unwrap_or_default();
         let plate = frame.inset(2.0, 4.0);
         // The plate would look odd behind an icon that has outgrown it.
         let fade = 1.0 - (scale - 1.0) / (config.magnification - 1.0).max(0.01);
@@ -968,26 +1147,42 @@ impl BarView {
         let moving = scale > 1.0 || pressed;
         let largest = if moving { config.magnification } else { 1.0 };
         let mut icon = icon_frame(frame, config.icon_size, scale);
-        icon.y -= self.jump(&item.key);
+        icon.y -= self.jump(&item.id);
+        if item.minimized {
+            icon = smaller(icon, MINIMIZED_SIZE);
+        }
         let shrink = if pressed { icon.w * 0.07 } else { 0.0 };
         // Pointing at a dusty icon wipes it clean for the moment.
         let dust = if item.done { 0.0 } else { item.dust * (1.0 - level.hover) };
         let alpha = if pressed && v.carrying.get() { 0.3 } else { 1.0 - MOST_FADED * dust };
+        let alpha = if item.minimized && !item.done {
+            alpha.min(MINIMIZED_OPACITY + (1.0 - MINIMIZED_OPACITY) * level.hover)
+        } else {
+            alpha
+        };
+        let motion = !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        // It should not jump then, but still look busy.
+        let alpha = if item.launching && !motion { alpha * 0.5 } else { alpha };
         let normal = icon.w / scale;
-        if let Some(picture) = icons::picture(item.path.as_deref(), normal * largest, density) {
+        if let Some(picture) = icons::picture(icon_of(item), normal * largest, density) {
             layers.icon.picture(icon.inset(shrink, shrink), &picture);
             layers.icon.opacity(alpha);
         }
 
-        if item.done || item.watched {
-            let (name, color) = if item.done {
-                ("checkmark", NSColor::systemGreenColor())
-            } else {
-                ("eye.fill", NSColor::systemIndigoColor())
-            };
+        let mark = if item.done {
+            Some(("checkmark", NSColor::systemGreenColor()))
+        } else if item.watched {
+            Some(("eye.fill", NSColor::systemIndigoColor()))
+        } else if item.minimized {
+            // Like the button that minimizes a window.
+            Some(("minus", NSColor::systemOrangeColor()))
+        } else {
+            None
+        };
+        if let Some((name, color)) = mark {
             let size = (normal * 0.42).max(12.0);
             let disc = icons::stamp(
-                format!("{name} {largest}"),
+                format!("{name} {size} {largest}"),
                 density * largest,
                 || (size, size),
                 |all| draw::symbol(name, all, &color),
@@ -1045,6 +1240,17 @@ fn icon_frame(button: Rect, icon_size: f64, scale: f64) -> Rect {
     Rect::new(button.center().0 - size / 2.0, bottom - size, size, size)
 }
 
+/// Icons of minimized windows are smaller and paler than others.
+const MINIMIZED_SIZE: f64 = 0.78;
+const MINIMIZED_OPACITY: f64 = 0.6;
+
+/// Shrinks an icon towards the middle of its lower edge.
+fn smaller(icon: Rect, share: f64) -> Rect {
+    let size = icon.w * share;
+    let bottom = icon.bottom() - (icon.h - size) / 4.0;
+    Rect::new(icon.center().0 - size / 2.0, bottom - size, size, size)
+}
+
 /// What dust takes from an icon's opacity at most.
 const MOST_FADED: f64 = 0.65;
 
@@ -1059,8 +1265,27 @@ fn jump(seconds: f64) -> f64 {
     if !(0.0..JUMPS).contains(&jumps) {
         return 0.0;
     }
+    hop(jumps) * (1.0 - 0.18 * jumps.floor())
+}
+
+/// One jump of a starting app takes this long.
+const BOUNCE_TIME: f64 = 0.65;
+
+/// How high a jumping thing is after so many jumps, from 0 to 1.
+fn hop(jumps: f64) -> f64 {
     let t = jumps.fract();
-    4.0 * t * (1.0 - t) * (1.0 - 0.18 * jumps.floor())
+    4.0 * t * (1.0 - t)
+}
+
+/// What the button looks like: a path, or one of the names in `icons`.
+fn icon_of(item: &Item) -> Option<&str> {
+    match item.kind {
+        Kind::App | Kind::Folder => item.path.as_deref(),
+        Kind::Launcher => Some(icons::START),
+        Kind::Warning => Some(icons::WARNING),
+        Kind::Trash { full: false } => Some(icons::TRASH),
+        Kind::Trash { full: true } => Some(icons::FULL_TRASH),
+    }
 }
 
 fn active_target(item: &Item) -> f64 {

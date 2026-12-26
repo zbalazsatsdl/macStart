@@ -21,8 +21,9 @@ fi
 
 app=dist/MacStart.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp resources/Info.plist "$app/Contents/"
+cp resources/MacStart.icns "$app/Contents/Resources/"
 cp target/release/macstart "$app/Contents/MacOS/"
 codesign --force --sign "${SIGN_IDENTITY:--}" "$app"
 if [ "${SIGN_IDENTITY:--}" = - ]; then

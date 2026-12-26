@@ -25,24 +25,26 @@ use objc2_app_kit::{
     NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
     NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
     NSWorkspaceOpenConfiguration, NSWorkspaceScreensDidSleepNotification,
-    NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillLaunchApplicationNotification,
 };
 use objc2_foundation::{
-    NSFileManager, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
-    NSURL, ns_string,
+    NSError, NSFileManager, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber,
+    NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
+    NSTimer, NSURL, ns_string,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::config::Config;
 use crate::dust::{AWAY, Dust};
 use crate::geometry::Rect;
-use crate::layout::{self, Click, Item, Pin};
+use crate::launches::Launches;
+use crate::layout::{self, Click, Item, Kind, Pin, shows_pins};
 use crate::model::{App, Display, DisplayId, Pid, ReservedStrip, Snapshot, Window, WindowId};
+use crate::places;
 use crate::platform::events::{self, Event};
 use crate::platform::thumbnails::{self, Image, Shot};
 use crate::platform::worker::{self, Move, Observation, Report, Request, WindowAction};
-use crate::platform::{ax, dock, window_server};
+use crate::platform::{ax, dock, spotlight, window_server};
 use crate::rewind::{self, History, Session};
 use crate::slices::Slice;
 use crate::ui::bar::{Bar, BarView};
@@ -75,6 +77,8 @@ const STARTING: Duration = Duration::from_secs(3);
 const TITLES: Duration = Duration::from_secs(3);
 /// The pointer has to rest on an icon before previews are taken.
 const PREVIEW_REST: Duration = Duration::from_millis(120);
+/// The system's list of all apps.
+const APPS_LIST: &str = "/System/Applications/Apps.app";
 const TELL_ME: &str = "Tell Me When It’s Done";
 const PIN_PIECE: &str = "Pin a Piece to the Bar…";
 const HOVER_OPEN: Duration = Duration::from_millis(400);
@@ -98,6 +102,8 @@ pub struct Controller {
     worker: Sender<Request>,
     pub snapshot: RefCell<Rc<Snapshot>>,
     pins: RefCell<Vec<Pin>>,
+    /// The buttons for the folders and the Trash.
+    pub places: RefCell<Vec<Item>>,
     bars: RefCell<Vec<Rc<Bar>>>,
     flyout: Lazy<Flyout>,
     /// Exists only while it is open.
@@ -126,6 +132,7 @@ pub struct Controller {
     dusted: Cell<Instant>,
     ids: Cell<u64>,
 
+    pub launches: RefCell<Launches>,
     pub ghost: Lazy<Ghost>,
     pub dust: RefCell<Dust>,
     pub history: RefCell<History>,
@@ -141,7 +148,7 @@ pub struct Controller {
 
 /// What a menu on the bar is about.
 pub enum MenuFor<'a> {
-    App(&'a Item),
+    Item(&'a Item),
     Slice(u64),
     /// The empty part.
     Bar,
@@ -282,6 +289,7 @@ pub fn observe() -> Observation {
             name: app.localizedName().map_or_else(|| format!("{pid}"), |n| n.to_string()),
             path,
             hidden: app.isHidden(),
+            launching: !app.isFinishedLaunching(),
         });
     }
     seen
@@ -378,6 +386,10 @@ impl Controller {
         let first_run = config.pins.is_none();
         let pins = config.pins.get_or_insert_with(dock::pinned_apps).clone();
 
+        let new_folders = config.folders.is_none();
+        config.folders.get_or_insert_with(places::first_folders);
+        let places = places::resolve(&config);
+
         let worker = worker::spawn(|report| {
             DispatchQueue::main().exec_async(move || {
                 if let Some(app) = controller() {
@@ -392,6 +404,7 @@ impl Controller {
             worker,
             snapshot: RefCell::default(),
             pins: RefCell::new(resolve_pins(&pins)),
+            places: RefCell::new(places),
             bars: RefCell::default(),
             flyout: Lazy::new(mtm),
             settings: RefCell::new(None),
@@ -409,6 +422,7 @@ impl Controller {
             beat: Cell::new(0),
             dusted: Cell::new(Instant::now()),
             ids: Cell::new(0),
+            launches: RefCell::default(),
             ghost: Lazy::new(mtm),
             dust: RefCell::default(),
             history: RefCell::default(),
@@ -422,11 +436,11 @@ impl Controller {
         }));
         CONTROLLER.with(|c| _ = c.set(app));
 
-        if first_run {
+        if first_run || new_folders {
             app.save();
-            if !ax::is_trusted() {
-                ax::request_trust();
-            }
+        }
+        if first_run && !ax::is_trusted() {
+            ax::request_trust();
         }
         if app.config.borrow().hide_system_dock {
             app.hide_dock();
@@ -455,6 +469,7 @@ impl Controller {
         // SAFETY: constant strings.
         unsafe {
             for name in [
+                NSWorkspaceWillLaunchApplicationNotification,
                 NSWorkspaceDidLaunchApplicationNotification,
                 NSWorkspaceDidTerminateApplicationNotification,
                 NSWorkspaceDidHideApplicationNotification,
@@ -499,6 +514,7 @@ impl Controller {
         self.refresh();
         self.remember_windows();
         self.settle_dust();
+        self.check_trash();
         icons::clear_old();
         let gone = [self.flyout.tidy(), self.map.tidy(), self.picker.tidy(), self.ghost.tidy()];
         if gone.contains(&true) {
@@ -720,8 +736,10 @@ impl Controller {
         if **self.snapshot.borrow() == snapshot {
             return;
         }
-        let another_app = self.snapshot.borrow().frontmost != snapshot.frontmost;
-        self.snapshot.replace(Rc::new(snapshot));
+        let before = self.snapshot.replace(Rc::new(snapshot));
+        let snapshot = self.snapshot.borrow().clone();
+        let another_app = before.frontmost != snapshot.frontmost;
+        self.follow_launches(&before, &snapshot);
         if another_app {
             self.settle_dust();
         }
@@ -735,18 +753,30 @@ impl Controller {
         let displays = displays(self.mtm);
         let snapshot = self.snapshot.borrow().clone();
         let pins = self.pins.borrow().clone();
-        let pins_on = self.config.borrow().pins_on;
+        let places = self.places.borrow().clone();
+        let (pins_on, warn) = {
+            let config = self.config.borrow();
+            // Nothing is known before the first look.
+            let known = !snapshot.apps.is_empty();
+            (config.pins_on, config.warn_accessibility && known && !snapshot.ax_trusted)
+        };
         for bar in self.bars() {
             let Some(display) = displays.iter().find(|d| d.id == bar.display) else { continue };
             if !bar.view.is_dragging() {
                 let mut items = layout::items_for(display, &displays, &snapshot, &pins, pins_on);
-                items.iter_mut().filter(|i| i.running()).for_each(|i| self.mark(i, &snapshot));
-                bar.view.set_items(items);
+                for item in &mut items {
+                    item.launching = !item.minimized && self.launches.borrow().has(&item.key);
+                    if item.running() {
+                        self.mark(item, &snapshot);
+                    }
+                }
+                let places = if shows_pins(display, pins_on) { &places[..] } else { &[] };
+                bar.view.set_items(layout::furnish(items, warn, places));
             }
         }
-        if let Some((display, key)) = self.flyout_owner() {
+        if let Some((display, item)) = self.flyout_owner() {
             // Its button may have moved, or lost a window.
-            self.show_flyout(display, &key);
+            self.show_flyout(display, &item);
         }
     }
 
@@ -763,13 +793,13 @@ impl Controller {
 
     // Pointer events from the views.
 
-    pub fn hovered(&self, display: DisplayId, key: Option<String>) {
+    pub fn hovered(&self, display: DisplayId, item: Option<String>) {
         let id = self.next_hover();
-        match key {
-            Some(key) if self.flyout_owner().is_some() => self.open_flyout(display, &key),
-            Some(key) => later(HOVER_OPEN, move |app| {
+        match item {
+            Some(item) if self.flyout_owner().is_some() => self.open_flyout(display, &item),
+            Some(item) => later(HOVER_OPEN, move |app| {
                 if app.hover.get() == id {
-                    app.open_flyout(display, &key);
+                    app.open_flyout(display, &item);
                 }
             }),
             None => self.close_flyout_soon(id),
@@ -809,29 +839,29 @@ impl Controller {
         }
     }
 
-    /// The bar and app that the flyout belongs to, while it is open.
+    /// The bar and the id of the item that the flyout belongs to, while it is open.
     fn flyout_owner(&self) -> Option<(DisplayId, String)> {
         self.flyout.existing()?.owner()
     }
 
     /// Shows the flyout and asks for new previews.
-    fn open_flyout(&self, display: DisplayId, key: &str) {
+    fn open_flyout(&self, display: DisplayId, item: &str) {
         self.update_titles();
-        self.show_flyout(display, key);
+        self.show_flyout(display, item);
         if !thumbnails::is_allowed() {
             return;
         }
-        let (id, key) = (self.hover.get(), key.to_owned());
+        let (id, item) = (self.hover.get(), item.to_owned());
         later(PREVIEW_REST, move |app| {
             if app.hover.get() == id {
-                app.take_previews(display, &key);
+                app.take_previews(display, &item);
             }
         });
     }
 
-    fn take_previews(&self, display: DisplayId, key: &str) {
+    fn take_previews(&self, display: DisplayId, id: &str) {
         let Some(view) = self.view(display) else { return };
-        let Some((item, _)) = view.button(key) else { return };
+        let Some((item, _)) = view.button(id) else { return };
         let scale = view.window().map_or(2.0, |w| w.backingScaleFactor());
         let size = (PREVIEW.0 * scale, PREVIEW.1 * scale);
         let wide = icons::is_wide();
@@ -844,9 +874,9 @@ impl Controller {
         thumbnails::capture(item.windows.iter().map(|w| shot(w.id)).collect());
     }
 
-    fn show_flyout(&self, display: DisplayId, key: &str) {
+    fn show_flyout(&self, display: DisplayId, id: &str) {
         let screen = screens(self.mtm).into_iter().find(|(d, _)| d.id == display);
-        let button = self.view(display).and_then(|v| v.button(key));
+        let button = self.view(display).and_then(|v| v.button(id));
         let (Some((_, screen)), Some((item, frame))) = (screen, button) else {
             self.hide_flyout();
             return;
@@ -867,6 +897,31 @@ impl Controller {
     }
 
     pub fn clicked(&self, display: DisplayId, item: &Item) {
+        if item.kind != Kind::App {
+            self.close_flyout();
+        }
+        match item.kind {
+            Kind::App => self.app_clicked(display, item),
+            Kind::Launcher if ax::is_trusted() => spotlight::toggle(),
+            // Keys cannot be pressed without the permission.
+            Kind::Launcher => self.open_file(APPS_LIST),
+            Kind::Warning => self.allow_accessibility(),
+            Kind::Folder => self.list_folder(display, item),
+            Kind::Trash { .. } => self.open_trash(),
+        }
+    }
+
+    /// Opens the list of apps that have the permission. The system's own dialog
+    /// also puts MacStart on it.
+    fn allow_accessibility(&self) {
+        ax::request_trust();
+        let page = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        if let Some(url) = NSURL::URLWithString(&NSString::from_str(page)) {
+            NSWorkspace::sharedWorkspace().openURL(&url);
+        }
+    }
+
+    fn app_clicked(&self, display: DisplayId, item: &Item) {
         self.acknowledge(&item.key);
         let snapshot = self.snapshot.borrow().clone();
         match layout::click(item, &snapshot) {
@@ -884,7 +939,7 @@ impl Controller {
             }
             Click::ChooseWindow => {
                 self.next_hover();
-                self.open_flyout(display, &item.key);
+                self.open_flyout(display, &item.id);
             }
         }
     }
@@ -912,7 +967,11 @@ impl Controller {
     pub fn show_menu(&self, view: &BarView, about: MenuFor, x: f64, y: f64) {
         self.close_flyout();
         let entries = match about {
-            MenuFor::App(item) => self.item_menu(item, view.display()),
+            MenuFor::Item(item) => match item.kind {
+                Kind::App => self.item_menu(item, view.display()),
+                Kind::Launcher => self.bar_menu(view.display()),
+                _ => self.special_menu(item),
+            },
             MenuFor::Slice(id) => self.slice_menu(id),
             MenuFor::Bar => self.bar_menu(view.display()),
         };
@@ -947,9 +1006,42 @@ impl Controller {
             n => Entry::new(format!("Quit {n} Unused Apps…"), Action::Sweep),
         });
         out.push(Entry::Separator);
+        let trash = self.config.borrow().trash;
+        out.push(Entry::new("Add Folder…", Action::AddFolder));
+        out.push(Entry::checked("Show Trash", Action::ShowTrash(!trash), trash));
+        out.push(Entry::Separator);
         out.push(Entry::new("MacStart Settings…", Action::Settings));
         out.push(Entry::Separator);
         out.push(Entry::new("Quit MacStart", Action::QuitMacStart));
+        out
+    }
+
+    /// The menu of a button that is not an app.
+    fn special_menu(&self, item: &Item) -> Vec<Entry> {
+        let path = item.path.clone().unwrap_or_default();
+        let mut out = match item.kind {
+            Kind::App | Kind::Launcher => vec![],
+            Kind::Warning => vec![
+                Entry::new("Allow Accessibility…", Action::AllowAccessibility),
+                Entry::new("Hide This Warning", Action::HideWarning),
+            ],
+            Kind::Folder => vec![
+                Entry::new("Open in Finder", Action::OpenFile(path.clone())),
+                Entry::new("Add Another Folder…", Action::AddFolder),
+                Entry::new("Remove from Bar", Action::RemoveFolder(path)),
+            ],
+            Kind::Trash { full } => vec![
+                Entry::new("Open Trash", Action::OpenTrash),
+                if full {
+                    Entry::new("Empty Trash…", Action::EmptyTrash)
+                } else {
+                    Entry::Note("Trash Is Empty".to_owned())
+                },
+                Entry::new("Remove from Bar", Action::ShowTrash(false)),
+            ],
+        };
+        out.push(Entry::Separator);
+        out.push(Entry::new("MacStart Settings…", Action::Settings));
         out
     }
 
@@ -1052,6 +1144,18 @@ impl Controller {
                 NSWorkspace::sharedWorkspace()
                     .selectFile_inFileViewerRootedAtPath(Some(&NSString::from_str(&path)), root);
             }
+            Action::OpenFile(path) => self.open_file(&path),
+            Action::AddFolder => self.add_folder(),
+            Action::RemoveFolder(path) => self.edit_folders(|f| f.retain(|p| *p != path)),
+            Action::ShowTrash(show) => self.show_trash(show),
+            Action::OpenTrash => self.open_trash(),
+            Action::EmptyTrash => self.empty_trash(),
+            Action::AllowAccessibility => self.allow_accessibility(),
+            Action::HideWarning => {
+                self.config.borrow_mut().warn_accessibility = false;
+                self.save();
+                self.update_items();
+            }
             Action::Hide(pids) => {
                 pids.into_iter().filter_map(running).for_each(|a| _ = a.hide());
             }
@@ -1083,8 +1187,21 @@ impl Controller {
             let config = NSWorkspaceOpenConfiguration::configuration();
             config.setActivates(true);
             let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-            NSWorkspace::sharedWorkspace()
-                .openApplicationAtURL_configuration_completionHandler(&url, &config, None);
+            if !self.snapshot.borrow().apps.iter().any(|a| a.key == key) {
+                self.launching(key);
+            }
+            let key = key.to_owned();
+            let opened = RcBlock::new(move |_: *mut NSRunningApplication, e: *mut NSError| {
+                if !e.is_null() {
+                    let key = key.clone();
+                    later(Duration::ZERO, move |app| app.launch_failed(&key));
+                }
+            });
+            NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+                &url,
+                &config,
+                Some(&opened),
+            );
             return;
         }
         // An unbundled program can only be brought forward.
@@ -1133,7 +1250,7 @@ impl Controller {
 
     // Settings.
 
-    fn save(&self) {
+    pub fn save(&self) {
         if let Err(e) = self.config.borrow().save(&self.config_path) {
             eprintln!("macstart: cannot save {}: {e}", self.config_path.display());
         }
@@ -1291,7 +1408,7 @@ impl Controller {
     }
 }
 
-fn shorten(s: &str, max: usize) -> String {
+pub fn shorten(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_owned();
     }

@@ -3,6 +3,8 @@
 pub mod ax;
 pub mod dock;
 pub mod events;
+pub mod files;
+pub mod spotlight;
 pub mod thumbnails;
 pub mod window_server;
 pub mod worker;

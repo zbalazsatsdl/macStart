@@ -21,6 +21,8 @@ pub struct App {
     pub name: String,
     pub path: Option<String>,
     pub hidden: bool,
+    /// It has a process, but is not ready yet.
+    pub launching: bool,
 }
 
 /// A layer-0 surface as reported by the window server.
@@ -108,6 +110,10 @@ pub fn real_windows(
     // from an app that plainly has something on screen carries no information.
     let has_visible = raw.iter().any(|w| w.on_screen && plausible(w));
     let ax = ax.filter(|list| !(list.is_empty() && has_visible));
+    // Without Accessibility nothing says which windows are minimized. But if an
+    // app shows none at all, those it keeps in a visible Space must be.
+    let guess = ax.is_none() && !app.hidden && !has_visible;
+    let put_away: Vec<&RawWindow> = raw.iter().filter(|w| guess && seems_minimized(w)).collect();
 
     let mut out: Vec<Window> = Vec::new();
     for w in raw.iter().filter(|w| w.alpha > 0.01) {
@@ -118,6 +124,7 @@ pub fn real_windows(
             None if w.on_screen => ax.is_none() && plausible(w),
             None if w.space == SpaceState::Nowhere => false,
             None if app.hidden => confirmed.contains(&w.id),
+            None if guess && seems_minimized(w) => !put_away.iter().any(|o| covers(o, w)),
             // Accessibility only lists windows in visible Spaces, so for the
             // others the window server is the only witness.
             None if w.space == SpaceState::Elsewhere => {
@@ -136,12 +143,25 @@ pub fn real_windows(
                     .or_else(|| w.name.clone())
                     .filter(|t| !t.is_empty()),
                 bounds: w.bounds,
-                minimized: info.is_some_and(|i| i.minimized),
+                minimized: info.map_or(guess && seems_minimized(w), |i| i.minimized),
                 on_screen: w.on_screen,
             });
         }
     }
     out
+}
+
+/// Closed windows are in no Space, and those of hidden apps look the same.
+fn seems_minimized(w: &RawWindow) -> bool {
+    !w.on_screen && w.space == SpaceState::Visible && w.alpha > 0.01 && plausible(w)
+}
+
+/// Whether `inner` lies within `outer`, like the popups and background tabs that
+/// a window keeps around. Of two with the same frame, the older one counts.
+fn covers(outer: &RawWindow, inner: &RawWindow) -> bool {
+    let (o, i) = (&outer.bounds, &inner.bounds);
+    let within = i.x >= o.x && i.y >= o.y && i.right() <= o.right() && i.bottom() <= o.bottom();
+    within && (o != i || outer.id < inner.id)
 }
 
 fn plausible(w: &RawWindow) -> bool {
@@ -207,7 +227,7 @@ mod tests {
     use super::*;
 
     fn app(hidden: bool) -> App {
-        App { pid: 7, key: "a".into(), name: "A".into(), path: None, hidden }
+        App { pid: 7, key: "a".into(), name: "A".into(), path: None, hidden, launching: false }
     }
 
     fn raw(id: WindowId, on_screen: bool, space: SpaceState) -> RawWindow {
@@ -255,6 +275,21 @@ mod tests {
         let got = real_windows(&app(false), &list, Some(&info), &HashSet::new());
         assert!(got[0].minimized);
         assert_eq!(got[0].title.as_deref(), Some("w1"));
+    }
+
+    #[test]
+    fn without_accessibility_an_app_that_shows_nothing_is_minimized() {
+        let mut popup = raw(2, false, Visible);
+        popup.bounds = Rect::new(50.0, 50.0, 400.0, 90.0);
+        let mut tab = raw(3, false, Visible);
+        tab.bounds = raw(1, false, Visible).bounds;
+        let mut list = vec![raw(1, false, Visible), popup, tab, raw(4, false, Nowhere)];
+        let got = real_windows(&app(false), &list, None, &HashSet::new());
+        assert_eq!(got.iter().map(|w| (w.id, w.minimized)).collect::<Vec<_>>(), [(1, true)]);
+        assert!(ids(&app(true), &list, None, &[]).is_empty(), "hidden is not minimized");
+        assert!(ids(&app(false), &list, Some(&[]), &[]).is_empty(), "it would be listed");
+        list.push(raw(5, true, Visible));
+        assert_eq!(ids(&app(false), &list, None, &[]), [5]);
     }
 
     #[test]

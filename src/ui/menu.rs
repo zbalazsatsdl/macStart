@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSControlStateValueOn, NSMenu, NSMenuItem, NSView};
-use objc2_foundation::{NSObject, NSPoint, NSString};
+use objc2_app_kit::{NSControlStateValueOn, NSMenu, NSMenuItem, NSView, NSWorkspace};
+use objc2_foundation::{NSFileManager, NSObject, NSPoint, NSSize, NSString};
 
 use crate::app;
 use crate::model::{DisplayId, Pid, Window};
@@ -23,6 +23,14 @@ pub enum Action {
     Pin(String),
     Unpin(String),
     ShowInFinder(String),
+    OpenFile(String),
+    AddFolder,
+    RemoveFolder(String),
+    ShowTrash(bool),
+    OpenTrash,
+    EmptyTrash,
+    AllowAccessibility,
+    HideWarning,
     Hide(Vec<Pid>),
     Quit(Vec<Pid>),
     /// Start or stop watching a window, or a slice of it.
@@ -46,6 +54,8 @@ pub enum Entry {
         action: Action,
         checked: bool,
     },
+    /// Opens a file, by its path.
+    File(String),
     /// Cannot be chosen.
     Note(String),
     Submenu(String, Vec<Entry>),
@@ -89,7 +99,19 @@ impl Target {
     }
 }
 
-/// Menu items do not retain their target, so `targets` has to outlive the menu.
+/// Has the item perform an action. Menu items do not retain their target, so
+/// `targets` has to outlive the menu.
+fn connect(item: &NSMenuItem, action: Action, targets: &mut Vec<Retained<Target>>) {
+    let target = Target::new(item.mtm(), action);
+    // SAFETY: the target outlives the menu, and `pick:` takes one object
+    // argument, as actions do.
+    unsafe {
+        item.setTarget(Some(&target));
+        item.setAction(Some(sel!(pick:)));
+    }
+    targets.push(target);
+}
+
 fn build(
     entries: Vec<Entry>,
     mtm: MainThreadMarker,
@@ -115,19 +137,22 @@ fn build(
                 item.setSubmenu(Some(&build(entries, mtm, targets)));
                 item
             }
+            Entry::File(path) => {
+                let file = NSString::from_str(&path);
+                let name = NSFileManager::defaultManager().displayNameAtPath(&file);
+                let item = item(&app::shorten(&name.to_string(), 60));
+                let icon = NSWorkspace::sharedWorkspace().iconForFile(&file);
+                icon.setSize(NSSize::new(16.0, 16.0));
+                item.setImage(Some(&icon));
+                connect(&item, Action::OpenFile(path), targets);
+                item
+            }
             Entry::Action { title, action, checked } => {
                 let item = item(&title);
-                let target = Target::new(mtm, action);
-                // SAFETY: the target outlives the menu, and `pick:` takes one
-                // object argument, as actions do.
-                unsafe {
-                    item.setTarget(Some(&target));
-                    item.setAction(Some(sel!(pick:)));
-                }
+                connect(&item, action, targets);
                 if checked {
                     item.setState(NSControlStateValueOn);
                 }
-                targets.push(target);
                 item
             }
         };

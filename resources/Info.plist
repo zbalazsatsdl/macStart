@@ -14,6 +14,20 @@
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>CFBundleIconFile</key>
+	<string>MacStart</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>MacStart asks Finder to empty the Trash when you choose that.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>MacStart lists what is new in this folder when you click it in the bar.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>MacStart lists what is new in this folder when you click it in the bar.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>MacStart lists what is new in this folder when you click it in the bar.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>MacStart lists what is new in this folder when you click it in the bar.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>MacStart lists what is new in this folder when you click it in the bar.</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>27.0</string>
 	<key>LSUIElement</key>

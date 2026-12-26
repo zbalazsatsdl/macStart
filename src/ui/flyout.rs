@@ -57,7 +57,7 @@ fn close_button(card: Rect) -> Rect {
 pub struct Flyout {
     view: Retained<FlyoutView>,
     panel: Retained<NSPanel>,
-    /// The bar and app it belongs to, while it is open.
+    /// The bar and the id of the item it belongs to, while it is open.
     open: RefCell<Option<(DisplayId, String)>>,
 }
 
@@ -99,7 +99,7 @@ impl Flyout {
         self.panel.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), true);
         self.panel.invalidateShadow();
         self.panel.orderFrontRegardless();
-        self.open.replace(Some((display, item.key.clone())));
+        self.open.replace(Some((display, item.id.clone())));
     }
 
     pub fn close(&self) {

@@ -4,9 +4,27 @@ use crate::config::{Alignment, PinsOn};
 use crate::geometry::Rect;
 use crate::model::{Display, DisplayId, Pid, Snapshot, Window};
 
-/// One taskbar button: an application on one monitor.
+/// What a button stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    App,
+    /// Opens Spotlight.
+    Launcher,
+    /// Something is wrong, and a click helps.
+    Warning,
+    Folder,
+    Trash {
+        full: bool,
+    },
+}
+
+/// One taskbar button: an application on one monitor, its minimized windows
+/// there, or something else that is always there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
+    /// Tells the buttons of one bar apart. An app can have two of them.
+    pub id: String,
+    pub kind: Kind,
     pub key: String,
     pub name: String,
     pub path: Option<String>,
@@ -18,6 +36,8 @@ pub struct Item {
     /// The app is open as far as this monitor goes: it has a window here, or it
     /// has none anywhere and this is the primary monitor.
     pub open: bool,
+    /// Stands for the app's minimized windows only.
+    pub minimized: bool,
     /// The focused window belongs to this button.
     pub active: bool,
     pub badge: Option<String>,
@@ -27,11 +47,15 @@ pub struct Item {
     pub watched: bool,
     /// Something is done, and nobody has looked yet.
     pub done: bool,
+    /// The app is starting.
+    pub launching: bool,
 }
 
 impl Item {
     fn new(key: &str, name: &str, path: Option<String>, pinned: bool) -> Self {
         Self {
+            id: key.to_owned(),
+            kind: Kind::App,
             key: key.to_owned(),
             name: name.to_owned(),
             path,
@@ -39,16 +63,45 @@ impl Item {
             pids: vec![],
             windows: vec![],
             open: false,
+            minimized: false,
             active: false,
             badge: None,
             dust: 0.0,
             watched: false,
             done: false,
+            launching: false,
         }
+    }
+
+    /// A button that does not stand for an app.
+    fn special(kind: Kind, id: String, name: &str, path: Option<String>) -> Self {
+        Self { id, kind, ..Self::new("", name, path, false) }
+    }
+
+    pub fn launcher() -> Self {
+        Self::special(Kind::Launcher, "macstart launcher".to_owned(), "Search", None)
+    }
+
+    pub fn warning() -> Self {
+        let name = "MacStart needs the Accessibility permission. Click to allow it.";
+        Self::special(Kind::Warning, "macstart warning".to_owned(), name, None)
+    }
+
+    pub fn folder(path: &str, name: &str) -> Self {
+        Self::special(Kind::Folder, format!("folder {path}"), name, Some(path.to_owned()))
+    }
+
+    pub fn trash(full: bool) -> Self {
+        Self::special(Kind::Trash { full }, "macstart trash".to_owned(), "Trash", None)
     }
 
     pub fn running(&self) -> bool {
         !self.pids.is_empty()
+    }
+
+    /// Pins can be put in another order.
+    pub fn movable(&self) -> bool {
+        self.pinned && !self.minimized
     }
 }
 
@@ -74,10 +127,27 @@ pub fn display_of(bounds: &Rect, displays: &[Display]) -> Option<DisplayId> {
         .map(|d| d.id)
 }
 
-/// Builds the buttons for one monitor.
+/// Whether a monitor has the pinned apps, the folders and the Trash.
+pub fn shows_pins(display: &Display, pins_on: PinsOn) -> bool {
+    display.primary || pins_on == PinsOn::AllMonitors
+}
+
+/// Puts the buttons that do not depend on what is running around the others.
+pub fn furnish(apps: Vec<Item>, warn: bool, places: &[Item]) -> Vec<Item> {
+    let mut out = vec![Item::launcher()];
+    if warn {
+        out.push(Item::warning());
+    }
+    out.extend(apps);
+    out.extend(places.iter().cloned());
+    out
+}
+
+/// Builds the buttons for the apps on one monitor.
 ///
 /// Pinned apps come first in pin order, then running apps in launch order. A
 /// running app without any window has no monitor, so the primary one adopts it.
+/// Minimized windows get buttons of their own at the end, one for each app.
 pub fn items_for(
     display: &Display,
     displays: &[Display],
@@ -85,7 +155,7 @@ pub fn items_for(
     pins: &[Pin],
     pins_on: PinsOn,
 ) -> Vec<Item> {
-    let show_all_pins = display.primary || pins_on == PinsOn::AllMonitors;
+    let show_all_pins = shows_pins(display, pins_on);
     let mut items: Vec<Item> =
         pins.iter().map(|p| Item::new(&p.key, &p.name, p.path.clone(), true)).collect();
 
@@ -99,13 +169,19 @@ pub fn items_for(
         item.badge = app.path.as_ref().and_then(|p| snapshot.badges.get(p)).cloned();
     }
 
+    let mut minimized = vec![];
     items.retain_mut(|item| {
+        let mut put_away = vec![];
         let mut anywhere = false;
         for w in snapshot.windows.iter().filter(|w| item.pids.contains(&w.pid)) {
             anywhere = true;
             if display_of(&w.bounds, displays) == Some(display.id) {
-                item.active |= snapshot.focused == Some(w.id);
-                item.windows.push(w.clone());
+                if w.minimized {
+                    put_away.push(w.clone());
+                } else {
+                    item.active |= snapshot.focused == Some(w.id);
+                    item.windows.push(w.clone());
+                }
             }
         }
         item.windows.sort_by_key(|w| w.id);
@@ -114,9 +190,34 @@ pub fn items_for(
             item.active = snapshot.frontmost.is_some_and(|p| item.pids.contains(&p));
         }
         item.open = adopted || !item.windows.is_empty();
-        item.open || (item.pinned && show_all_pins)
+        let shown = item.open || (item.pinned && show_all_pins);
+        if !put_away.is_empty() {
+            put_away.sort_by_key(|w| w.id);
+            minimized.push(Item {
+                id: format!("minimized {}", item.key),
+                windows: put_away,
+                open: true,
+                minimized: true,
+                active: false,
+                // Once is enough.
+                badge: item.badge.clone().filter(|_| !shown),
+                ..item.clone()
+            });
+        }
+        shown
     });
+    items.extend(minimized);
     items
+}
+
+/// The buttons that have a separator in front of them: the first minimized one,
+/// and the first of the folders and the Trash.
+pub fn splits(items: &[Item]) -> Vec<usize> {
+    let section = |item: &Item| match item.kind {
+        Kind::Folder | Kind::Trash { .. } => 2,
+        _ => i32::from(item.minimized),
+    };
+    (1..items.len()).filter(|i| section(&items[*i]) != section(&items[i - 1])).collect()
 }
 
 /// What a left click on a button does.
@@ -144,12 +245,16 @@ pub fn click(item: &Item, snapshot: &Snapshot) -> Click {
 const MIN_BUTTON_WIDTH: f64 = 30.0;
 /// Space between the outermost buttons and the ends of the bar.
 pub const PADDING: f64 = 10.0;
+/// Room for a separator between buttons.
+pub const SEPARATOR: f64 = 17.0;
 
 /// Button frames within a bar that may be up to `max_width` wide. Buttons are
 /// `button_width` wide, or less if they do not all fit. Returns fewer than
-/// `count` frames if even the narrowest buttons do not fit.
+/// `count` frames if even the narrowest buttons do not fit. There is room for a
+/// separator in front of each of the buttons in `splits`.
 pub fn button_frames(
     count: usize,
+    splits: &[usize],
     button_width: f64,
     max_width: f64,
     bar_height: f64,
@@ -158,14 +263,20 @@ pub fn button_frames(
     if count == 0 {
         return vec![];
     }
-    let available = (max_width - 2.0 * PADDING).max(0.0);
+    let gap = SEPARATOR * splits.len() as f64;
+    let available = (max_width - 2.0 * PADDING - gap).max(0.0);
     let width = (available / count as f64).floor().clamp(MIN_BUTTON_WIDTH, button_width);
     let count = count.min((available / width) as usize);
     let start = match alignment {
         Alignment::Left => PADDING,
-        Alignment::Center => ((max_width - width * count as f64) / 2.0).round(),
+        Alignment::Center => ((max_width - width * count as f64 - gap) / 2.0).round(),
     };
-    (0..count).map(|i| Rect::new(start + i as f64 * width, 0.0, width, bar_height)).collect()
+    (0..count)
+        .map(|i| {
+            let gap = SEPARATOR * splits.iter().filter(|s| i >= **s).count() as f64;
+            Rect::new(start + i as f64 * width + gap, 0.0, width, bar_height)
+        })
+        .collect()
 }
 
 /// Where slices of windows go: next to each other at the right end of the bar,
@@ -304,10 +415,10 @@ impl Band {
 /// at `x`. Only pinned buttons can be displaced.
 pub fn drop_index(frames: &[Rect], items: &[Item], from: usize, x: f64) -> usize {
     let mut to = from;
-    while to > 0 && items[to - 1].pinned && x < frames[to - 1].center().0 {
+    while to > 0 && items[to - 1].movable() && x < frames[to - 1].center().0 {
         to -= 1;
     }
-    while to + 1 < frames.len() && items[to + 1].pinned && x > frames[to + 1].center().0 {
+    while to + 1 < frames.len() && items[to + 1].movable() && x > frames[to + 1].center().0 {
         to += 1;
     }
     to
@@ -331,7 +442,14 @@ mod tests {
     }
 
     fn app(pid: Pid, key: &str) -> App {
-        App { pid, key: key.into(), name: key.into(), path: Some(format!("/{key}")), hidden: false }
+        App {
+            pid,
+            key: key.into(),
+            name: key.into(),
+            path: Some(format!("/{key}")),
+            hidden: false,
+            launching: false,
+        }
     }
 
     fn window(id: u32, pid: Pid, x: f64) -> Window {
@@ -433,6 +551,78 @@ mod tests {
     }
 
     #[test]
+    fn minimized_windows_get_their_own_buttons_at_the_end() {
+        let d = displays();
+        let away = |id, pid, x| Window { minimized: true, on_screen: false, ..window(id, pid, x) };
+        let mut s = Snapshot {
+            apps: vec![app(1, "pin"), app(2, "gone"), app(3, "both")],
+            windows: vec![
+                away(1, 1, 0.0),
+                away(2, 2, 0.0),
+                window(3, 3, 0.0),
+                away(5, 3, 0.0),
+                away(4, 3, 0.0),
+                away(6, 2, 2000.0),
+            ],
+            ..Default::default()
+        };
+        s.badges.insert("/gone".into(), "1".into());
+        s.badges.insert("/both".into(), "2".into());
+        let one = items_for(&d[0], &d, &s, &[pin("pin")], PinsOn::PrimaryMonitor);
+        assert_eq!(keys(&one), ["pin", "both", "pin", "gone", "both"]);
+        assert_eq!(splits(&one), [2]);
+        let ids: std::collections::HashSet<_> = one.iter().map(|i| &i.id).collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(one[1].windows, [s.windows[2].clone()]);
+        assert_eq!(one[4].windows.iter().map(|w| w.id).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(one[3].badge.as_deref(), Some("1"));
+        assert!(one[1].badge.is_some() && one[4].badge.is_none());
+        assert!(one[0].movable() && !one[2].movable());
+        assert_eq!(click(&one[0], &s), Click::Open);
+        assert_eq!(click(&one[3], &s), Click::Raise(s.windows[1].clone()));
+        assert_eq!(click(&one[4], &s), Click::ChooseWindow);
+        let two = items_for(&d[1], &d, &s, &[pin("pin")], PinsOn::PrimaryMonitor);
+        assert_eq!(keys(&two), ["gone"]);
+        assert!(splits(&two).is_empty(), "nothing to separate from");
+    }
+
+    #[test]
+    fn other_buttons_go_around_the_apps() {
+        let d = displays();
+        let mut s = Snapshot {
+            apps: vec![app(1, "a")],
+            windows: vec![window(1, 1, 0.0)],
+            ..Default::default()
+        };
+        let places = [Item::folder("/tmp", "tmp"), Item::trash(true)];
+        let items = |s: &Snapshot, warn| {
+            let apps = items_for(&d[0], &d, s, &[pin("p")], PinsOn::AllMonitors);
+            furnish(apps, warn, &places)
+        };
+        let calm = items(&s, false);
+        let ids: Vec<&str> = calm.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["macstart launcher", "p", "a", "folder /tmp", "macstart trash"]);
+        assert_eq!(splits(&calm), [3]);
+        assert_eq!(items(&s, true)[1].kind, Kind::Warning);
+        s.windows.push(Window { minimized: true, ..window(2, 1, 0.0) });
+        assert_eq!(splits(&items(&s, false)), [3, 4], "one more for minimized windows");
+        // Pins cannot be dragged past the launcher.
+        let frames = button_frames(5, &[3], BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
+        assert_eq!(drop_index(&frames, &calm, 1, -100.0), 1);
+        assert!(!calm[0].movable() && !calm[3].movable());
+    }
+
+    #[test]
+    fn separator_takes_room_between_the_buttons() {
+        let f = |n, w| button_frames(n, &[2], BUTTON_WIDTH, w, 48.0, Alignment::Center);
+        let three = f(3, 1000.0);
+        assert_eq!(three[0].right(), three[1].x);
+        assert_eq!(three[1].right() + SEPARATOR, three[2].x);
+        assert!((three[0].x - (1000.0 - three[2].right())).abs() <= 1.0, "centered");
+        assert!(f(25, 1000.0)[24].right() <= 1000.0 - PADDING);
+    }
+
+    #[test]
     fn clicks_follow_the_windows_rules() {
         let d = displays();
         let mut s = Snapshot {
@@ -453,7 +643,7 @@ mod tests {
 
     #[test]
     fn buttons_center_then_shrink_then_overflow() {
-        let f = |n, w| button_frames(n, BUTTON_WIDTH, w, 48.0, Alignment::Center);
+        let f = |n, w| button_frames(n, &[], BUTTON_WIDTH, w, 48.0, Alignment::Center);
         assert_eq!(f(3, 1000.0)[1].center().0, 500.0);
         let shrunk = f(25, 1000.0);
         assert_eq!(shrunk.len(), 25);
@@ -462,7 +652,7 @@ mod tests {
         let overflow = f(100, 1000.0);
         assert!(overflow.len() < 100 && overflow.last().unwrap().right() <= 1000.0 - PADDING);
         assert!(f(0, 1000.0).is_empty() && f(5, 30.0).is_empty());
-        let left = button_frames(2, BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
+        let left = button_frames(2, &[], BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
         assert_eq!(left[0].x, PADDING);
     }
 
@@ -475,7 +665,7 @@ mod tests {
             ..Default::default()
         };
         let items = items_for(&d[0], &d, &s, &[pin("a"), pin("b"), pin("c")], PinsOn::AllMonitors);
-        let frames = button_frames(4, BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
+        let frames = button_frames(4, &[], BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
         assert_eq!(drop_index(&frames, &items, 0, frames[2].center().0 + 1.0), 2);
         assert_eq!(drop_index(&frames, &items, 0, 9999.0), 2);
         assert_eq!(drop_index(&frames, &items, 2, 0.0), 0);
@@ -491,7 +681,7 @@ mod tests {
             (21, Alignment::Center),
             (30, Alignment::Left),
         ]
-        .map(|(n, a)| (button_frames(n, BUTTON_WIDTH, 1000.0, 48.0, a), m))
+        .map(|(n, a)| (button_frames(n, &[], BUTTON_WIDTH, 1000.0, 48.0, a), m))
         .to_vec()
     }
 

@@ -17,9 +17,13 @@ On the first run MacStart copies the pinned apps from your Dock and asks for Acc
 
 MacStart asks for Screen Recording the first time you use a feature that needs it. macOS wants the app to be opened again after that.
 
+While Accessibility is missing, a warning sign shows in the bar. Click it to open the right page of System Settings, or right-click it to hide it for good.
+
 | Permission | Needed for | Without it |
 |---|---|---|
-| Accessibility | raising, minimizing and closing single windows; window titles; minimized windows; badges; keeping zoomed windows above the bar; moving windows to other monitors; going back to earlier layouts | clicks act on whole apps |
+| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; going back to earlier layouts | clicks act on whole apps, and which apps are minimized is a guess |
+| Automation of Finder (optional) | emptying the Trash | empty it in Finder |
+| Folders such as Downloads (optional) | listing what is new in them | they still open in Finder |
 | Screen Recording (optional) | live previews in the flyout; telling when a window is done; pinning pieces of windows | a list of windows |
 
 macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with the first code signing certificate in your keychain, so the permission survives a rebuild. Without a certificate it signs ad hoc, and you have to grant the permission again after every build.
@@ -28,22 +32,30 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 
 | Action | Result |
 |---|---|
+| Click the MacStart button, the one with the Apple logo | opens Spotlight, by pressing its keyboard shortcut |
 | Click an app with one window here | raises it, or minimizes it if it is already in front |
 | Click an app with several windows here | shows them to choose from |
+| Click a minimized app, after the separator | restores its window, or shows them to choose from if there are several |
 | Click an app with no window here | opens it, or brings it forward if it is running |
 | Point at an app | magnifies it, like the Dock, and shows its windows; each can be closed from there |
+| Click a folder | lists the 20 things that were added to it last |
+| Click the Trash | opens it in Finder; right-click to empty it |
+| Drop files on a folder or the Trash | moves them there; onto another volume they are copied, as in Finder |
 | Drag a pinned app | reorders the pins |
 | Drag an app to another monitor | moves its windows there |
 | Scroll over an empty part of the bar | goes back to earlier window layouts |
 | Click a pinned piece of a window | shows that window |
 | Right-click an app, or a window above it | everything below for its windows, and pin or unpin, hide, close, quit |
-| Right-click an empty part of the bar | swap monitors, quit unused apps, MacStart settings, quit |
+| Right-click an empty part of the bar, or the MacStart button | swap monitors, quit unused apps, add folders, show the Trash, MacStart settings, quit |
 | Click the right end of the bar | shows the desktop |
 
 - The bar has the rounded corners of the Dock, but spans the whole monitor. A colored line marks the active app.
+- Minimized windows have their own icons after a separator, one for each app. They are smaller and paler, with an orange minus sign. A pinned app keeps its usual place as well.
 - A window that spans monitors belongs to the one showing most of it. Windows in other Spaces and minimized windows count too.
 - An app that runs without any window (often Finder) has no monitor, so it appears on the primary one.
-- Pinned apps appear on every bar. This can be limited to the primary monitor.
+- An icon bounces while its app is starting.
+- Pinned apps, folders and the Trash appear on every bar. This can be limited to the primary monitor. The MacStart button is always on every bar.
+- The first folders are those in the Dock, or Downloads if there are none. Right-click one to remove it or to add another.
 - The bar does not cover full-screen apps.
 
 ### Moving windows between monitors
@@ -104,8 +116,8 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `model.rs`, `layout.rs` | The rules: which surfaces are real windows, which monitor they belong to, what a click means. No OS calls; unit tested. |
 | `platform/worker.rs` | A thread that takes snapshots and acts on windows. Accessibility calls block until the other app answers, so they never run on the main thread. |
 | `platform/window_server.rs`, `platform/ax.rs` | The window list, Spaces and Accessibility. |
-| `platform/dock.rs`, `platform/thumbnails.rs` | The macOS Dock and pictures of windows. |
-| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
+| `platform/dock.rs`, `platform/files.rs`, `platform/thumbnails.rs` | The macOS Dock, folders and the Trash, and pictures of windows. |
+| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
 | `ui/` | The bar, flyout, menus and settings window, made with AppKit. |
 | `app.rs` | The controller that ties them together. |
 
@@ -119,7 +131,7 @@ target/debug/macstart --dump          # what each bar would show, as text
 target/debug/macstart --render DIR    # the bars as PNG files
 ```
 
-`MACSTART_CONFIG=/some/file.toml` uses another settings file.
+`MACSTART_CONFIG=/some/file.toml` uses another settings file. The app's icon is `resources/icon.svg`; run `scripts/icon.sh` after changing it.
 
 ## License
 

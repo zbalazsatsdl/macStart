@@ -13,8 +13,9 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
 
 use crate::app;
 use crate::config::Config;
-use crate::layout::{Item, items_for};
+use crate::layout::{Item, Kind, furnish, items_for, shows_pins};
 use crate::model::{Display, Snapshot};
+use crate::places;
 use crate::platform::dock;
 use crate::platform::worker::Worker;
 use crate::ui::bar::BarView;
@@ -25,9 +26,15 @@ fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Vec<Item>)>) 
     let pins = app::resolve_pins(&config.pins.clone().unwrap_or_else(dock::pinned_apps));
     let snapshot = Worker::new().snapshot(app::observe());
     let displays = app::displays(mtm);
+    let places = places::resolve(&config);
     let bars = displays
         .iter()
-        .map(|d| (d.clone(), items_for(d, &displays, &snapshot, &pins, config.pins_on)))
+        .map(|d| {
+            let apps = items_for(d, &displays, &snapshot, &pins, config.pins_on);
+            let places = if shows_pins(d, config.pins_on) { &places[..] } else { &[] };
+            let warn = config.warn_accessibility && !snapshot.ax_trusted;
+            (d.clone(), furnish(apps, warn, places))
+        })
         .collect();
     (config, snapshot, bars)
 }
@@ -40,17 +47,23 @@ pub fn dump(mtm: MainThreadMarker) {
         let primary = if display.primary { ", primary" } else { "" };
         println!("\n{} (display {}{primary})", display.name, display.id);
         for item in items {
-            let state = match (item.active, item.open, item.pinned) {
-                (true, ..) => "active",
-                (_, true, _) => "open",
+            let state = match &item {
+                i if i.kind == Kind::Launcher => "launcher",
+                i if i.kind == Kind::Warning => "warning",
+                i if i.kind == Kind::Folder => "folder",
+                i if i.kind == (Kind::Trash { full: true }) => "full",
+                i if i.kind == (Kind::Trash { full: false }) => "empty",
+                i if i.minimized => "minimized",
+                i if i.active => "active",
+                i if i.open => "open",
                 _ => "pinned",
             };
             let badge = item.badge.map(|b| format!(" [{b}]")).unwrap_or_default();
-            println!("  {state:<7} {}{badge}", item.name);
+            println!("  {state:<9} {}{badge}", item.name);
             for w in item.windows {
                 let b = w.bounds;
                 println!(
-                    "            #{} {}x{} at {},{}{} {}",
+                    "              #{} {}x{} at {},{}{} {}",
                     w.id,
                     b.w,
                     b.h,

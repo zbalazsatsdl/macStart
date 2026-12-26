@@ -101,6 +101,13 @@ pub struct Config {
     pub dust_hours: f64,
     /// A watched window is done after this many seconds without a change.
     pub quiet_seconds: f64,
+    /// Show the Trash next to the folders.
+    pub trash: bool,
+    /// Show a warning in the bar while the Accessibility permission is missing.
+    pub warn_accessibility: bool,
+    /// Folders in the bar. Missing until the first run, which copies them from
+    /// the Dock.
+    pub folders: Option<Vec<String>>,
     /// Bundle identifiers of pinned apps. Missing until the first run, which
     /// copies them from the Dock.
     pub pins: Option<Vec<String>>,
@@ -123,6 +130,9 @@ impl Default for Config {
             hide_system_dock: false,
             dust_hours: 4.0,
             quiet_seconds: 10.0,
+            trash: true,
+            warn_accessibility: true,
+            folders: None,
             pins: None,
             dock_backup: None,
         }

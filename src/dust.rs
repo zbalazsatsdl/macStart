@@ -104,7 +104,7 @@ mod tests {
     use super::*;
 
     fn app(pid: Pid, key: &str) -> App {
-        App { pid, key: key.into(), name: key.into(), path: None, hidden: false }
+        App { pid, key: key.into(), name: key.into(), path: None, hidden: false, launching: false }
     }
 
     #[test]
