@@ -20,7 +20,7 @@ use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
     CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
-use objc2_foundation::{NSData, NSSize, NSString};
+use objc2_foundation::{NSSize, NSString};
 
 use super::draw;
 use crate::geometry::Rect;
@@ -37,10 +37,6 @@ fn built_in(name: &str) -> Option<Retained<NSImage>> {
     // SAFETY: constant strings.
     let system = unsafe {
         match name {
-            START => {
-                let svg = NSData::with_bytes(include_bytes!("../../resources/start.svg"));
-                return NSImage::initWithData(NSImage::alloc(), &svg);
-            }
             WARNING => NSImageNameCaution,
             TRASH => NSImageNameTrashEmpty,
             FULL_TRASH => NSImageNameTrashFull,
@@ -113,6 +109,15 @@ pub fn clear_old() {
     }
 }
 
+/// The Apple logo as in the menu bar, on a black tile the size of an app's icon.
+fn start(all: Rect) {
+    let tile = all.inset(all.w * 0.098, all.h * 0.098);
+    draw::fill(tile, tile.w * 0.226, &NSColor::blackColor());
+    if let Some(logo) = symbol("apple.logo") {
+        draw::image(&logo, all.inset(all.w * 0.15, all.h * 0.15), 1.0);
+    }
+}
+
 /// An app's icon for `size` points on a monitor with `density` pixels per point.
 /// An app without a known path gets the system's generic icon.
 pub fn picture(path: Option<&str>, size: f64, density: f64) -> Option<Picture> {
@@ -123,16 +128,14 @@ pub fn picture(path: Option<&str>, size: f64, density: f64) -> Option<Picture> {
         return Some(icon);
     }
     // AppKit may call back while it draws, so nothing is borrowed here.
-    let file = || NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
-    let icon = built_in(path).unwrap_or_else(file);
     let side = pixels as f64;
-    let logo = if path == START { symbol("apple.logo") } else { None };
-    let icon = drawing((side, side), 1.0, |all| {
-        draw::image(&icon, all, 1.0);
-        if let Some(logo) = &logo {
-            draw::image(logo, all.inset(side * 0.2, side * 0.2), 1.0);
-        }
-    })?;
+    let icon = if path == START {
+        drawing((side, side), 1.0, start)?
+    } else {
+        let file = || NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
+        let icon = built_in(path).unwrap_or_else(file);
+        drawing((side, side), 1.0, |all| draw::image(&icon, all, 1.0))?
+    };
     CACHE.with_borrow_mut(|cache| {
         cache.since.get_or_insert_with(Instant::now);
         cache.icons.insert(key, icon.clone());
