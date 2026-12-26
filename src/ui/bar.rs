@@ -1056,11 +1056,17 @@ impl BarView {
         let below = Rect::new(0.0, shelf.center().1, width, shelf.h / 2.0 + self.gap());
         layers.below.fill(below, 0.0, &backing(BARELY));
         layers.shelf.fill(shelf, radius, &backing(opacity(&config).max(BARELY)));
-        // A dark and a light line, so that the shape shows on any background.
-        let dark = NSColor::blackColor().colorWithAlphaComponent(0.18);
-        layers.shelf.outline(shelf, radius, &dark);
-        let light = NSColor::whiteColor().colorWithAlphaComponent(0.35);
-        layers.inner.outline(shelf.inset(1.0, 1.0), (radius - 1.0).max(0.0), &light);
+        let line = config.outline_opacity / 100.0;
+        if let Some(color) = config.outline_color {
+            layers.shelf.outline(shelf, radius, &draw::color(color).colorWithAlphaComponent(line));
+            layers.inner.hide();
+        } else {
+            // A dark and a light line, so that the shape shows on any background.
+            let dark = NSColor::blackColor().colorWithAlphaComponent(line * 0.5);
+            layers.shelf.outline(shelf, radius, &dark);
+            let light = NSColor::whiteColor().colorWithAlphaComponent(line);
+            layers.inner.outline(shelf.inset(1.0, 1.0), (radius - 1.0).max(0.0), &light);
+        }
         if v.target.get() {
             let accent = NSColor::controlAccentColor();
             layers.target.fill(shelf, radius, &accent.colorWithAlphaComponent(0.25));

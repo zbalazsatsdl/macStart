@@ -91,6 +91,10 @@ pub struct Config {
     pub color: Option<Color>,
     /// Of the bar's background, in percent. 0 is solid, 100 is invisible.
     pub transparency: f64,
+    /// Of the line around the bar. A light and a dark line if missing.
+    pub outline_color: Option<Color>,
+    /// Of the line around the bar, in percent. 0 is invisible, 100 is solid.
+    pub outline_opacity: f64,
     /// In percent. 0 is square, 100 makes the ends of the bar half circles.
     pub corner_rounding: f64,
     /// Shorten zoomed and tiled windows so they end above the bar.
@@ -125,6 +129,8 @@ impl Default for Config {
             magnification: 1.8,
             color: None,
             transparency: 80.0,
+            outline_color: None,
+            outline_opacity: 35.0,
             corner_rounding: 70.0,
             keep_windows_clear: true,
             hide_system_dock: false,
@@ -188,6 +194,7 @@ impl Config {
         self.magnification =
             or(self.magnification, default.magnification).clamp(MAGNIFICATION.0, MAGNIFICATION.1);
         self.transparency = or(self.transparency, default.transparency).clamp(0.0, 100.0);
+        self.outline_opacity = or(self.outline_opacity, default.outline_opacity).clamp(0.0, 100.0);
         self.corner_rounding = or(self.corner_rounding, default.corner_rounding).clamp(0.0, 100.0);
         self.dust_hours = or(self.dust_hours, default.dust_hours).clamp(0.0, DUST_HOURS);
         self.quiet_seconds =
@@ -211,6 +218,8 @@ impl Config {
         self.magnification = default.magnification;
         self.color = default.color;
         self.transparency = default.transparency;
+        self.outline_color = default.outline_color;
+        self.outline_opacity = default.outline_opacity;
         self.corner_rounding = default.corner_rounding;
     }
 
@@ -243,6 +252,8 @@ mod tests {
             dock_backup: Some(DockBackup { autohide: Some(false), autohide_delay: None }),
             alignment: Alignment::Left,
             color: Some(Color { r: 0x1e, g: 0x90, b: 0xff }),
+            outline_color: Some(Color { r: 0xff, g: 0, b: 0 }),
+            outline_opacity: 50.0,
             ..Default::default()
         };
         config.save(&path).unwrap();
@@ -285,16 +296,19 @@ mod tests {
         assert_eq!(c.icon_size, 28.0);
         (c.transparency, c.alignment) = (400.0, Alignment::Left);
         c.corner_rounding = -5.0;
+        (c.outline_color, c.outline_opacity) = (Some(Color { r: 0, g: 255, b: 0 }), 101.0);
         c.gap = 1000.0;
         c.color = Some(Color { r: 255, g: 0, b: 0 });
         (c.dust_hours, c.quiet_seconds) = (-1.0, 0.0);
         c.sanitize();
         assert_eq!((c.transparency, c.corner_rounding), (100.0, 0.0));
         assert_eq!(c.gap, GAP);
+        assert_eq!(c.outline_opacity, 100.0);
         assert_eq!((c.dust_hours, c.quiet_seconds), (0.0, 3.0));
         c.reset_appearance();
         assert_eq!((c.transparency, c.alignment), (80.0, Alignment::Center));
         assert_eq!((c.corner_rounding, c.color), (70.0, None));
+        assert_eq!((c.outline_opacity, c.outline_color), (35.0, None));
         assert_eq!(c.gap, 6.0);
         assert!(c.hide_system_dock && c.pins.is_some());
     }

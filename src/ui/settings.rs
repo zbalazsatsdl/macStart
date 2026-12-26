@@ -35,6 +35,8 @@ struct Widgets {
     magnification: (Retained<NSSlider>, Retained<NSTextField>),
     color: (Retained<NSSegmentedControl>, Retained<NSColorWell>),
     transparency: (Retained<NSSlider>, Retained<NSTextField>),
+    outline_color: (Retained<NSSegmentedControl>, Retained<NSColorWell>),
+    outline_opacity: (Retained<NSSlider>, Retained<NSTextField>),
     rounding: (Retained<NSSlider>, Retained<NSTextField>),
     alignment: Retained<NSSegmentedControl>,
     dust: (Retained<NSSlider>, Retained<NSTextField>),
@@ -68,6 +70,14 @@ define_class!(
         fn pick_color(&self, sender: Option<&AnyObject>) {
             if let Some(widgets) = self.ivars().get() {
                 widgets.color.0.setSelectedSegment(CUSTOM);
+            }
+            self.changed(sel!(changed:), sender);
+        }
+
+        #[unsafe(method(pickOutline:))]
+        fn pick_outline(&self, sender: Option<&AnyObject>) {
+            if let Some(widgets) = self.ivars().get() {
+                widgets.outline_color.0.setSelectedSegment(CUSTOM);
             }
             self.changed(sel!(changed:), sender);
         }
@@ -116,10 +126,9 @@ impl Widgets {
         }
         c.gap = self.gap.0.doubleValue().round();
         c.magnification = (self.magnification.0.doubleValue() * 10.0).round() / 10.0;
-        c.color = match self.color.0.selectedSegment() {
-            CUSTOM => shown_color(&self.color.1),
-            _ => None,
-        };
+        c.color = chosen_color(&self.color);
+        c.outline_color = chosen_color(&self.outline_color);
+        c.outline_opacity = self.outline_opacity.0.doubleValue().round();
         c.transparency = self.transparency.0.doubleValue().round();
         c.corner_rounding = self.rounding.0.doubleValue().round();
         c.dust_hours = self.dust.0.doubleValue().round();
@@ -152,11 +161,16 @@ impl Widgets {
             _ => "Off".to_owned(),
         };
         set(&self.magnification, c.magnification, magnification);
-        self.color.0.setSelectedSegment(if c.color.is_some() { CUSTOM } else { 0 });
-        // Setting the color that is being picked would disturb the color panel.
-        if let Some(color) = c.color.filter(|c| shown_color(&self.color.1) != Some(*c)) {
-            self.color.1.setColor(&draw::color(color));
+        for ((choice, well), color) in
+            [(&self.color, c.color), (&self.outline_color, c.outline_color)]
+        {
+            choice.setSelectedSegment(if color.is_some() { CUSTOM } else { 0 });
+            // Setting the color that is being picked would disturb the color panel.
+            if let Some(color) = color.filter(|c| shown_color(well) != Some(*c)) {
+                well.setColor(&draw::color(color));
+            }
         }
+        set(&self.outline_opacity, c.outline_opacity, format!("{:.0}%", c.outline_opacity));
         set(&self.transparency, c.transparency, format!("{:.0}%", c.transparency));
         set(&self.rounding, c.corner_rounding, format!("{:.0}%", c.corner_rounding));
         let hours = match c.dust_hours {
@@ -181,6 +195,12 @@ impl Widgets {
             button.setTitle(if allowed { ns_string!("Allowed") } else { ns_string!("Allow…") });
         }
     }
+}
+
+fn chosen_color(
+    (choice, well): &(Retained<NSSegmentedControl>, Retained<NSColorWell>),
+) -> Option<Color> {
+    (choice.selectedSegment() == CUSTOM).then(|| shown_color(well)).flatten()
 }
 
 fn shown_color(well: &NSColorWell) -> Option<Color> {
@@ -220,7 +240,15 @@ impl SettingsWindow {
             gap: builder.slider((0.0, GAP)),
             icon_size: builder.slider((MIN_ICON, HEIGHT.1 - ICON_MARGIN)),
             magnification: builder.slider(MAGNIFICATION),
-            color: (builder.segments(&["Automatic", "Custom"]), builder.color_well()),
+            color: (
+                builder.segments(&["Automatic", "Custom"]),
+                builder.color_well("Custom background color", sel!(pickColor:)),
+            ),
+            outline_color: (
+                builder.segments(&["Automatic", "Custom"]),
+                builder.color_well("Custom outline color", sel!(pickOutline:)),
+            ),
+            outline_opacity: builder.slider((0.0, 100.0)),
             transparency: builder.slider((0.0, 100.0)),
             rounding: builder.slider((0.0, 100.0)),
             alignment: builder.segments(&["Left", "Center"]),
@@ -243,6 +271,8 @@ impl SettingsWindow {
             ("Magnification:", &w.magnification.0, Some(&w.magnification.1)),
             ("Background color:", &w.color.0, Some(&w.color.1)),
             ("Background transparency:", &w.transparency.0, Some(&w.transparency.1)),
+            ("Outline color:", &w.outline_color.0, Some(&w.outline_color.1)),
+            ("Outline opacity:", &w.outline_opacity.0, Some(&w.outline_opacity.1)),
             ("Corner rounding:", &w.rounding.0, Some(&w.rounding.1)),
             ("Icon position:", &w.alignment, None),
             ("", &reset, None),
@@ -255,11 +285,13 @@ impl SettingsWindow {
             ("Control other apps' windows:", &w.control, None),
             ("See window contents:", &w.previews, None),
         ]);
-        // The color well has no text, so it has no baseline to align.
-        let color_row = grid.rowAtIndex(4);
-        color_row.setRowAlignment(NSGridRowAlignment::None);
-        color_row.setYPlacement(NSGridCellPlacement::Center);
-        for first_of_group in [9, 11, 15] {
+        // Color wells have no text, so they have no baseline to align.
+        for index in [4, 6] {
+            let color_row = grid.rowAtIndex(index);
+            color_row.setRowAlignment(NSGridRowAlignment::None);
+            color_row.setYPlacement(NSGridCellPlacement::Center);
+        }
+        for first_of_group in [11, 13, 17] {
             grid.rowAtIndex(first_of_group).setTopPadding(14.0);
         }
 
@@ -370,15 +402,15 @@ impl Builder<'_> {
         }
     }
 
-    fn color_well(&self) -> Retained<NSColorWell> {
+    fn color_well(&self, label: &str, action: Sel) -> Retained<NSColorWell> {
         let well = NSColorWell::colorWellWithStyle(NSColorWellStyle::Minimal, self.mtm);
         // Transparency has a slider of its own.
         well.setSupportsAlpha(false);
         well.setColor(&draw::color(FIRST_COLOR));
-        well.setAccessibilityLabel(Some(ns_string!("Custom background color")));
+        well.setAccessibilityLabel(Some(&NSString::from_str(label)));
         unsafe {
             well.setTarget(Some(self.target));
-            well.setAction(Some(sel!(pickColor:)));
+            well.setAction(Some(action));
         }
         well.widthAnchor().constraintEqualToConstant(44.0).setActive(true);
         well.heightAnchor().constraintEqualToConstant(22.0).setActive(true);

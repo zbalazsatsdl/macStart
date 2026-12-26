@@ -102,6 +102,8 @@ Right-click an app or an empty part of the bar and choose **MacStart Settings…
 | Magnification | 1.8× | how much icons grow under the pointer; 1 turns it off |
 | Background color | Automatic | follows the light or dark appearance, or a color of your own; lower the transparency to make it stronger |
 | Background transparency | 80% | 0% is solid, 100% leaves only the outline |
+| Outline color | Automatic | a light and a dark line that show on any background, or one line in a color of your own |
+| Outline opacity | 35% | 0% hides the outline, 100% is solid |
 | Corner rounding | 70% | 0% is square, 100% makes the ends half circles |
 | Icon position | Center | or against the left edge |
 | Unused icons fade after | 4 h | they start to fade after a quarter of that; 0 is never |
