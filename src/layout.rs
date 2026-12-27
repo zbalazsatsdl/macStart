@@ -122,6 +122,13 @@ impl Item {
         !self.pids.is_empty()
     }
 
+    /// How many things are open behind this button: the tabs of its windows, and
+    /// the windows without tabs. Nothing if that is no news.
+    pub fn count(&self) -> Option<usize> {
+        let count = self.windows.iter().map(|w| w.tabs.max(1)).sum();
+        (count > 1).then_some(count)
+    }
+
     /// Pins can be put in another order.
     pub fn movable(&self) -> bool {
         self.pinned && !self.minimized && !self.beside_folders()
@@ -809,6 +816,7 @@ mod tests {
             bounds: Rect::new(x, 100.0, 800.0, 600.0),
             minimized: false,
             on_screen: true,
+            tabs: 0,
         }
     }
 
@@ -1261,6 +1269,34 @@ mod tests {
         let items = split(&items_for(&d[0], &d, &s, &[], PinsOn::AllMonitors), s.focused);
         assert_eq!(items.iter().filter(|i| !i.extra).count(), 2);
         assert_eq!(items[0].badge.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_button_counts_the_tabs_and_windows_behind_it() {
+        let d = displays();
+        let tabs = |tabs, w| Window { tabs, ..w };
+        let mut s = Snapshot {
+            apps: vec![app(1, "browser"), app(2, "editor"), app(3, "single")],
+            windows: vec![
+                tabs(12, window(1, 1, 0.0)),
+                tabs(1, window(2, 1, 0.0)),
+                tabs(5, window(3, 1, 2000.0)),
+                window(4, 2, 0.0),
+                window(5, 2, 0.0),
+                window(6, 3, 0.0),
+            ],
+            ..Default::default()
+        };
+        let counts = |items: &[Item]| items.iter().map(Item::count).collect::<Vec<_>>();
+        let one = items_for(&d[0], &d, &s, &[pin("p")], PinsOn::AllMonitors);
+        assert_eq!(counts(&one), [None, Some(13), Some(2), None], "a single one is no news");
+        let two = items_for(&d[1], &d, &s, &[], PinsOn::AllMonitors);
+        assert_eq!(counts(&two), [Some(5)], "only what is on this monitor");
+        let labeled = split(&one, None);
+        assert_eq!(counts(&labeled), [None, Some(12), None, None, None, None]);
+        s.windows[0].minimized = true;
+        let one = items_for(&d[0], &d, &s, &[], PinsOn::AllMonitors);
+        assert_eq!(counts(&one), [None, Some(2), None, Some(12)], "minimized ones are apart");
     }
 
     #[test]

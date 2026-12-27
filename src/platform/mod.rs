@@ -7,6 +7,7 @@ pub mod events;
 pub mod files;
 pub mod hotkeys;
 pub mod spotlight;
+mod tabs;
 pub mod thumbnails;
 pub mod titles;
 pub mod window_server;

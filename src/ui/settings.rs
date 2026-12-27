@@ -55,6 +55,7 @@ struct Widgets {
     throwing: Retained<NSButton>,
     heat: Retained<NSButton>,
     cobwebs: Retained<NSButton>,
+    counts: Retained<NSButton>,
     control: Retained<NSButton>,
     previews: Retained<NSButton>,
 }
@@ -178,6 +179,7 @@ impl Widgets {
         c.throwing = is_on(&self.throwing);
         c.heat = is_on(&self.heat);
         c.cobwebs = is_on(&self.cobwebs);
+        c.counts = is_on(&self.counts);
     }
 
     fn show(&self, c: &Config, status: Status) {
@@ -241,6 +243,7 @@ impl Widgets {
         set_on(&self.throwing, c.throwing);
         set_on(&self.heat, c.heat);
         set_on(&self.cobwebs, c.cobwebs);
+        set_on(&self.counts, c.counts);
         set_on(&self.login, status.starts_at_login);
         for (button, allowed) in [
             (&self.control, status.may_control_windows),
@@ -321,6 +324,7 @@ impl SettingsWindow {
             throwing: builder.checkbox("Throw icons to other monitors", sel!(changed:)),
             heat: builder.checkbox("Busy apps glow", sel!(changed:)),
             cobwebs: builder.checkbox("Cobwebs on forgotten apps", sel!(changed:)),
+            counts: builder.checkbox("Count tabs and windows", sel!(changed:)),
             control: builder.button("Allow…", sel!(allowControl:)),
             previews: builder.button("Allow…", sel!(allowPreviews:)),
         };
@@ -366,6 +370,7 @@ impl SettingsWindow {
             ("", &w.throwing, None),
             ("", &w.heat, None),
             ("", &w.cobwebs, None),
+            ("", &w.counts, None),
         ]);
         start_group(&extras, 3);
 

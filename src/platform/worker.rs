@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 use super::ax::{self, Element};
 use super::events;
+use super::tabs::Tabs;
 use super::window_server::{self, Spaces};
 use crate::geometry::Rect;
 use crate::model::{
-    App, AxWindow, Pid, RawWindow, ReservedStrip, Snapshot, WindowId, frame_clear_of_bar,
+    App, AxWindow, Pid, RawWindow, ReservedStrip, Snapshot, Window, WindowId, frame_clear_of_bar,
     frame_following_bar, real_windows,
 };
 
@@ -26,6 +27,8 @@ pub struct Observation {
     pub dock: Option<Pid>,
     /// Look at everything again, also at what seems unchanged.
     pub thorough: bool,
+    /// Whether to count the tabs of windows.
+    pub count_tabs: bool,
     /// Where windows must not extend. Empty to leave windows alone.
     pub reserved: Vec<ReservedStrip>,
 }
@@ -175,6 +178,7 @@ pub struct Worker {
     elements: HashMap<WindowId, Element>,
     titles: HashMap<WindowId, String>,
     confirmed: HashSet<WindowId>,
+    tabs: Tabs,
     badges: HashMap<String, String>,
     badges_read: Option<Instant>,
     corrections: Corrections,
@@ -198,6 +202,7 @@ impl Worker {
             elements: HashMap::new(),
             titles: HashMap::new(),
             confirmed: HashSet::new(),
+            tabs: Tabs::default(),
             badges: HashMap::new(),
             badges_read: None,
             corrections: Corrections::default(),
@@ -230,6 +235,9 @@ impl Worker {
         }
         self.follow(&raw);
         self.forget_all_but(&pids, &raw);
+        if !(trusted && seen.count_tabs) {
+            self.tabs.clear();
+        }
 
         let mut windows = vec![];
         for app in &seen.apps {
@@ -239,6 +247,7 @@ impl Worker {
             }
             let mine: Vec<RawWindow> = raw.iter().filter(|w| w.pid == app.pid).cloned().collect();
             let ax = self.apps.get(&app.pid).and_then(|s| s.windows.as_deref()).filter(|_| trusted);
+            let first = windows.len();
             for mut w in real_windows(app, &mine, ax, &self.confirmed) {
                 if w.on_screen {
                     self.confirmed.insert(w.id);
@@ -248,6 +257,9 @@ impl Worker {
                     None => w.title = self.titles.get(&w.id).cloned(),
                 }
                 windows.push(w);
+            }
+            if trusted && seen.count_tabs {
+                self.count_tabs(app, &mut windows[first..], seen.thorough);
             }
         }
 
@@ -289,6 +301,7 @@ impl Worker {
         self.elements.retain(|id, _| ids.contains(id));
         self.titles.retain(|id, _| ids.contains(id));
         self.confirmed.retain(|id| ids.contains(id));
+        self.tabs.retain(&ids);
         self.corrections.0.retain(|id, _| ids.contains(id));
     }
 
@@ -320,6 +333,23 @@ impl Worker {
                 state.windows = Some(infos);
             }
             Err(ax::Unresponsive) => state.unanswered(now),
+        }
+    }
+
+    /// Fills in how many tabs these windows of one app have.
+    fn count_tabs(&mut self, app: &App, windows: &mut [Window], thorough: bool) {
+        let state = self.apps.get(&app.pid);
+        let news = match state {
+            _ if thorough => Instant::now(),
+            Some(state) => state.changed + SETTLE,
+            None => return,
+        };
+        let mut answers = state.is_some_and(|s| s.retry_after.is_none());
+        for w in windows {
+            if answers && let Some(element) = self.elements.get(&w.id) {
+                answers = self.tabs.read(w.id, element, &app.key, news).is_ok();
+            }
+            w.tabs = self.tabs.of(w.id);
         }
     }
 

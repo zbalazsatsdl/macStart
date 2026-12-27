@@ -77,6 +77,8 @@ pub struct Window {
     pub bounds: Rect,
     pub minimized: bool,
     pub on_screen: bool,
+    /// 0 if it has none, or if the app does not tell.
+    pub tabs: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,6 +161,7 @@ pub fn real_windows(
                 bounds: w.bounds,
                 minimized: info.map_or(guess && seems_minimized(w), |i| i.minimized),
                 on_screen: w.on_screen,
+                tabs: 0,
             });
         }
     }

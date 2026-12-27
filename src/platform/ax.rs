@@ -31,6 +31,9 @@ pub fn request_trust() {
     unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) };
 }
 
+/// How deep in a window to search for tabs. Those of Chrome are at level 7.
+const TAB_BAR_DEPTH: usize = 9;
+
 /// The app did not answer in time, as opposed to answering "no".
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unresponsive;
@@ -131,6 +134,53 @@ impl Element {
             out.push((info, window));
         }
         Ok(out)
+    }
+
+    /// Searches a window for its bar of tabs, and counts them. `unmarked` as in
+    /// `tabs`. It only looks into what can hold such a bar, so never into a
+    /// document or a web page.
+    pub fn tab_bar(&self, unmarked: bool) -> Result<Option<(Element, usize)>, Unresponsive> {
+        let mut level = vec![self.clone()];
+        for _ in 0..TAB_BAR_DEPTH {
+            let mut next = vec![];
+            for element in level {
+                for child in element.elements("AXChildren")? {
+                    match child.string("AXRole")?.as_deref() {
+                        Some("AXTabGroup") => {
+                            let count = child.tabs(unmarked)?;
+                            if count > 0 {
+                                return Ok(Some((child, count)));
+                            }
+                        }
+                        Some("AXGroup" | "AXSplitGroup" | "AXToolbar") => next.push(child),
+                        _ => {}
+                    }
+                }
+            }
+            level = next;
+        }
+        Ok(None)
+    }
+
+    /// On a bar of tabs: how many there are, also in groups. 0 if the bar is gone.
+    /// `unmarked` also counts buttons that do not say that they are tabs.
+    pub fn tabs(&self, unmarked: bool) -> Result<usize, Unresponsive> {
+        let mut count = 0;
+        let mut groups = vec![self.clone()];
+        while let Some(group) = groups.pop() {
+            for child in group.elements("AXChildren")? {
+                match child.string("AXRole")?.as_deref() {
+                    Some("AXRadioButton") => {
+                        let marked = unmarked
+                            || child.string("AXSubrole")?.as_deref() == Some("AXTabButton");
+                        count += usize::from(marked);
+                    }
+                    Some("AXTabGroup" | "AXGroup") => groups.push(child),
+                    _ => {}
+                }
+            }
+        }
+        Ok(count)
     }
 
     pub fn is_minimized(&self) -> bool {

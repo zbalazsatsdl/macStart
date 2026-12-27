@@ -157,6 +157,8 @@ pub struct Config {
     pub heat: bool,
     /// Icons that have faded completely get cobwebs.
     pub cobwebs: bool,
+    /// Show how many tabs and windows an app has.
+    pub counts: bool,
     /// Show the Trash next to the folders.
     pub trash: bool,
     /// Show a warning in the bar while the Accessibility permission is missing.
@@ -196,6 +198,7 @@ impl Default for Config {
             throwing: true,
             heat: true,
             cobwebs: true,
+            counts: true,
             trash: true,
             warn_accessibility: true,
             folders: None,

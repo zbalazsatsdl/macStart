@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::layout::{Buttons, Kind, items_for, shows_pins};
 use crate::model::{Display, Snapshot};
 use crate::platform::dock;
-use crate::platform::worker::Worker;
+use crate::platform::worker::{Observation, Worker};
 use crate::ui::bar::BarView;
 use crate::ui::flyout::FlyoutView;
 use crate::ui::settings::{SettingsWindow, Status};
@@ -26,7 +26,8 @@ use crate::{jars, places};
 fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Buttons)>) {
     let config = Config::load(&Config::path());
     let pins = app::resolve_pins(&config.pins.clone().unwrap_or_else(dock::pinned_apps));
-    let mut snapshot = Worker::new().snapshot(app::observe());
+    let seen = Observation { count_tabs: config.counts, ..app::observe() };
+    let mut snapshot = Worker::new().snapshot(seen);
     let displays = app::displays(mtm);
     let mut places = places::resolve(&config);
     let mut jars = vec![];
@@ -84,19 +85,22 @@ pub fn dump(mtm: MainThreadMarker) {
                 i if i.open => "open",
                 _ => "pinned",
             };
-            let badge = item.badge.map(|b| format!(" [{b}]")).unwrap_or_default();
+            let badge = item.badge.as_ref().map(|b| format!(" [{b}]")).unwrap_or_default();
+            let count = item.count().filter(|_| config.counts);
+            let count = count.map(|n| format!(" ({n} open)")).unwrap_or_default();
             let labeled = if item.label.is_some() { " (labeled)" } else { "" };
-            println!("  {state:<9} {}{badge}{labeled}", item.name);
+            println!("  {state:<9} {}{badge}{count}{labeled}", item.name);
             for w in item.windows {
                 let b = w.bounds;
                 println!(
-                    "              #{} {}x{} at {},{}{} {}",
+                    "              #{} {}x{} at {},{}{}{} {}",
                     w.id,
                     b.w,
                     b.h,
                     b.x,
                     b.y,
                     if w.minimized { " minimized" } else { "" },
+                    if w.tabs > 0 { format!(" tabs: {}", w.tabs) } else { String::new() },
                     w.title.unwrap_or_default()
                 );
             }

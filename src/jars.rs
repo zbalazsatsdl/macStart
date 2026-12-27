@@ -79,6 +79,7 @@ impl Stored {
             bounds: self.frame,
             minimized: false,
             on_screen: false,
+            tabs: 0,
         }
     }
 
@@ -611,6 +612,7 @@ mod tests {
             bounds: Rect::new(f64::from(id), 0.0, 800.0, 600.0),
             minimized: false,
             on_screen: true,
+            tabs: 0,
         }
     }
 

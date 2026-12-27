@@ -156,6 +156,8 @@ struct ButtonLayers {
     /// The label as it was last drawn, so that it is only drawn when it changes.
     text: RefCell<Option<(Label, Picture)>>,
     badge: Layer,
+    /// How many tabs and windows there are.
+    count: Layer,
     /// The number key of the button.
     number: Layer,
 }
@@ -184,6 +186,7 @@ impl ButtonLayers {
             label: Layer::on(root),
             text: RefCell::default(),
             badge: Layer::on(root),
+            count: Layer::on(root),
             number: Layer::on(root),
         }
     }
@@ -199,6 +202,7 @@ impl ButtonLayers {
             &self.line,
             &self.label,
             &self.badge,
+            &self.count,
             &self.number,
         ] {
             layer.order(z);
@@ -1419,19 +1423,32 @@ impl BarView {
             layers.label.hide();
         }
 
-        let badge = item.badge.as_ref().and_then(|badge| {
+        let pill = |kind: &str, text: &str, draw_back: fn(Rect)| {
             let font = NSFont::boldSystemFontOfSize(9.0);
-            let height = 14.0;
+            let height = PILL_HEIGHT;
             let widest = (frame.w / scale - 8.0).max(height);
             icons::stamp(
-                format!("badge {badge} {largest}"),
+                format!("{kind} {text} {largest}"),
                 density * largest,
-                || ((draw::text_size(badge, &font).0 + 7.0).clamp(height, widest), height),
+                || ((draw::text_size(text, &font).0 + 7.0).clamp(height, widest), height),
                 |all| {
-                    draw::fill(all, all.h / 2.0, &NSColor::systemRedColor());
-                    draw::text(badge, all, &font, &NSColor::whiteColor(), NSTextAlignment::Center);
+                    draw_back(all);
+                    draw::text(text, all, &font, &NSColor::whiteColor(), NSTextAlignment::Center);
                 },
             )
+        };
+        let count = item.count().filter(|_| config.counts);
+        if let Some((picture, (w, h))) =
+            count.and_then(|n| pill("count", &n.to_string(), draw_count))
+        {
+            let place = count_place(icon, plate.x, (w * scale, h * scale), scale);
+            layers.count.picture(place, &picture);
+        } else {
+            layers.count.hide();
+        }
+
+        let badge = item.badge.as_ref().and_then(|badge| {
+            pill("badge", badge, |all| draw::fill(all, all.h / 2.0, &NSColor::systemRedColor()))
         });
         let badge = badge.map(|(picture, (w, h))| {
             let (w, h) = (w * scale, h * scale);
@@ -1461,6 +1478,19 @@ impl BarView {
             layers.number.hide();
         }
     }
+}
+
+/// Where the count goes: at the lower left corner of the icon, away from the
+/// badge, the number key and the marks at the other corners.
+fn count_place(icon: Rect, edge: f64, (w, h): (f64, f64), scale: f64) -> Rect {
+    Rect::new((icon.x - 4.0 * scale).max(edge), icon.bottom() - h * 0.8, w, h)
+}
+
+/// Gray, as a count does not ask for attention like a badge.
+fn draw_count(all: Rect) {
+    let radius = all.h / 2.0;
+    draw::fill(all, radius, &NSColor::colorWithWhite_alpha(0.28, 0.95));
+    draw::outline(all, radius, &NSColor::whiteColor().colorWithAlphaComponent(0.35));
 }
 
 /// Where the plate of a number key goes: at the upper left corner of the icon,
@@ -1539,6 +1569,8 @@ fn end_margin(config: &Config) -> f64 {
 
 /// How far badges stick out above their icon, at normal size.
 const BADGE_RISE: f64 = 3.5;
+/// Of badges and counts, at normal size.
+const PILL_HEIGHT: f64 = 14.0;
 
 /// The icon within a button that is magnified by `scale`. Icons grow upwards
 /// from a common baseline.
@@ -1613,6 +1645,16 @@ fn corner_radius(config: &Config) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_leaves_room_for_the_mark_and_stays_on_its_button() {
+        let icon = Rect::new(8.0, 10.0, 28.0, 28.0);
+        let place = count_place(icon, 2.0, (17.0, 14.0), 1.0);
+        assert_eq!((place.x, place.right()), (4.0, 21.0));
+        assert!(place.bottom() < 44.0, "above the line of the active app");
+        let small = count_place(Rect::new(4.0, 10.0, 28.0, 28.0), 2.0, (17.0, 14.0), 1.0);
+        assert_eq!(small.x, 2.0);
+    }
 
     #[test]
     fn a_number_stays_clear_of_the_badge() {

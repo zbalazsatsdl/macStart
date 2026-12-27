@@ -720,6 +720,7 @@ impl Controller {
         self.refreshed.set(Instant::now());
         let mut seen = Observation { thorough, ..self.observation() };
         let config = self.config.borrow();
+        seen.count_tabs = config.counts;
         if config.keep_windows_clear {
             let screens = screens(self.mtm);
             let primary = screens.first().map_or(0.0, |(d, _)| d.bounds.h);

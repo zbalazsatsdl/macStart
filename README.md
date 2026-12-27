@@ -21,7 +21,7 @@ While Accessibility is missing, a warning sign shows in the bar. Click it to ope
 
 | Permission | Needed for | Without it |
 |---|---|---|
-| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; window jars; going back to earlier layouts; showing the numbers while the modifiers of the number keys are held | clicks act on whole apps, and which apps are minimized is a guess; the number keys work, but no numbers show |
+| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; counting tabs; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; window jars; going back to earlier layouts; showing the numbers while the modifiers of the number keys are held | clicks act on whole apps, and which apps are minimized is a guess; the number keys work, but no numbers show |
 | Automation of Finder (optional) | emptying the Trash | empty it in Finder |
 | Folders such as Downloads (optional) | listing what is new in them | they still open in Finder |
 | Screen Recording (optional) | live previews in the flyout; telling when a window is done; pinning pieces of windows | a list of windows |
@@ -74,6 +74,14 @@ Set **Combine windows** to **Never** to give every window a button of its own wi
 - A bar that shows labels does not magnify.
 - Badges, the glow of busy apps, cobwebs and the bouncing of starting apps show only on the first button of their app. The eye and the check mark go on the button of their window.
 - Apps without a window on the monitor, folders, the Trash and jars stay icons.
+
+### Counts
+
+A gray number at the lower left of an icon says how many tabs and windows the app has on this monitor, from two up. A window with tabs counts once for each tab, any other window once. With labels, each window has its own number. The red badges at the upper right are those of the Dock, such as unread messages.
+
+- Tabs are counted in Chrome, and in other apps that tell Accessibility about them in the same way, as Safari, Finder and Terminal should. They are counted again every few seconds.
+- Nextpad++ does not mark its tabs as such, so it is on a list in `platform/tabs.rs`.
+- Many Electron apps, such as Tabby, and some others, such as Double Commander, do not tell. Only their windows count.
 
 ### Number keys
 
@@ -157,6 +165,7 @@ Right-click an app or an empty part of the bar and choose **MacStart Settings…
 | Throw icons to other monitors | on | dragging them there always works |
 | Busy apps glow | on | |
 | Cobwebs on forgotten apps | on | needs a time after which unused icons fade |
+| Count tabs and windows | on | the gray numbers; the red badges stay |
 
 The window also has the pins, zoomed windows, macOS Dock, login and permission settings. Everything is stored in `~/Library/Application Support/MacStart/config.toml`.
 
@@ -167,6 +176,7 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `model.rs`, `layout.rs` | The rules: which surfaces are real windows, which monitor they belong to, what a click means. No OS calls; unit tested. |
 | `platform/worker.rs` | A thread that takes snapshots and acts on windows. Accessibility calls block until the other app answers, so they never run on the main thread. |
 | `platform/window_server.rs`, `platform/ax.rs` | The window list, Spaces and Accessibility. |
+| `platform/tabs.rs` | How many tabs each window has, and when to count them again. |
 | `platform/dock.rs`, `platform/files.rs`, `platform/thumbnails.rs` | The macOS Dock, folders and the Trash, and pictures of windows. |
 | `platform/cpu.rs` | How much processor time each process has used. |
 | `platform/hotkeys.rs` | Shortcuts that work in every app, through Carbon's hot keys. They need no permission. |

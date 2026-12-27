@@ -126,6 +126,7 @@ mod tests {
             bounds: Rect::default(),
             minimized: false,
             on_screen: true,
+            tabs: 0,
         });
         for (after, at) in [(&window, now), (&none, now), (&slow, now + LONGEST)] {
             let mut l = started();
