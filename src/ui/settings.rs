@@ -56,6 +56,7 @@ struct Widgets {
     heat: Retained<NSButton>,
     cobwebs: Retained<NSButton>,
     counts: Retained<NSButton>,
+    suggest_pairs: Retained<NSButton>,
     control: Retained<NSButton>,
     previews: Retained<NSButton>,
 }
@@ -180,6 +181,7 @@ impl Widgets {
         c.heat = is_on(&self.heat);
         c.cobwebs = is_on(&self.cobwebs);
         c.counts = is_on(&self.counts);
+        c.suggest_pairs = is_on(&self.suggest_pairs);
     }
 
     fn show(&self, c: &Config, status: Status) {
@@ -244,6 +246,7 @@ impl Widgets {
         set_on(&self.heat, c.heat);
         set_on(&self.cobwebs, c.cobwebs);
         set_on(&self.counts, c.counts);
+        set_on(&self.suggest_pairs, c.suggest_pairs);
         set_on(&self.login, status.starts_at_login);
         for (button, allowed) in [
             (&self.control, status.may_control_windows),
@@ -325,6 +328,7 @@ impl SettingsWindow {
             heat: builder.checkbox("Busy apps glow", sel!(changed:)),
             cobwebs: builder.checkbox("Cobwebs on forgotten apps", sel!(changed:)),
             counts: builder.checkbox("Count tabs and windows", sel!(changed:)),
+            suggest_pairs: builder.checkbox("Suggest windows to pair", sel!(changed:)),
             control: builder.button("Allow…", sel!(allowControl:)),
             previews: builder.button("Allow…", sel!(allowPreviews:)),
         };
@@ -371,6 +375,7 @@ impl SettingsWindow {
             ("", &w.heat, None),
             ("", &w.cobwebs, None),
             ("", &w.counts, None),
+            ("", &w.suggest_pairs, None),
         ]);
         start_group(&extras, 3);
 

@@ -43,6 +43,9 @@ pub enum Action {
     Watch(Window, Option<u64>),
     ChooseSlice(Window, DisplayId),
     RemoveSlice(u64),
+    /// Pair the second window with the first, or part them.
+    Pair(Window, Window),
+    Unpair(WindowId),
     Move {
         windows: Vec<Window>,
         from: DisplayId,

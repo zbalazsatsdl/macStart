@@ -12,6 +12,7 @@ mod launches;
 mod layout;
 mod model;
 mod numbers;
+mod pairs;
 mod places;
 mod platform;
 mod rewind;

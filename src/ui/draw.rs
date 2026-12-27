@@ -13,6 +13,7 @@ use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSS
 use super::icons;
 use crate::config::Color;
 use crate::geometry::Rect;
+use crate::pairs::COLORS;
 
 pub fn ns(r: Rect) -> NSRect {
     NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.w, r.h))
@@ -22,6 +23,22 @@ pub fn ns(r: Rect) -> NSRect {
 pub fn color(Color { r, g, b }: Color) -> Retained<NSColor> {
     let [r, g, b] = [r, g, b].map(|v| f64::from(v) / 255.0);
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
+}
+
+/// The color of the dots of a pair. Blue comes late, as it is close to the line
+/// that marks the active app.
+pub fn pair_color(index: usize) -> Retained<NSColor> {
+    let colors: [fn() -> Retained<NSColor>; COLORS] = [
+        NSColor::systemGreenColor,
+        NSColor::systemOrangeColor,
+        NSColor::systemPinkColor,
+        NSColor::systemPurpleColor,
+        NSColor::systemYellowColor,
+        NSColor::systemTealColor,
+        NSColor::systemBrownColor,
+        NSColor::systemBlueColor,
+    ];
+    colors[index % COLORS]()
 }
 
 pub fn fill(rect: Rect, radius: f64, color: &NSColor) {

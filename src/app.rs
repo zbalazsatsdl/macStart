@@ -45,6 +45,7 @@ use crate::launches::Launches;
 use crate::layout::{self, Buttons, Click, Item, Kind, Pin, shows_pins};
 use crate::model::{App, Display, DisplayId, Pid, ReservedStrip, Snapshot, Window, WindowId};
 use crate::numbers::Numbers;
+use crate::pairs::{self, Pairing};
 use crate::places;
 use crate::platform::events::{self, Event};
 use crate::platform::thumbnails::{self, Image, Shot};
@@ -56,6 +57,7 @@ use crate::slices::Slice;
 use crate::ui::bar::{Bar, BarView};
 use crate::ui::flyout::{Flyout, PREVIEW};
 use crate::ui::ghost::Ghost;
+use crate::ui::hint::Hint;
 use crate::ui::icons;
 use crate::ui::lazy::Lazy;
 use crate::ui::map::Map;
@@ -102,7 +104,7 @@ pub fn controller() -> Option<&'static Controller> {
     CONTROLLER.with(|c| c.get().copied())
 }
 
-/// The features in `carry`, `dust`, `numbers`, `rewind`, `slices` and `watch`
+/// The features in `carry`, `dust`, `numbers`, `pairs`, `rewind`, `slices` and `watch`
 /// each add their own methods and use the fields named after them.
 pub struct Controller {
     pub mtm: MainThreadMarker,
@@ -166,6 +168,9 @@ pub struct Controller {
     pub watches: RefCell<Vec<Watched>>,
     pub done: RefCell<Vec<Done>>,
     pub numbers: RefCell<Numbers>,
+    pub pairing: RefCell<Pairing>,
+    /// Suggests a pair.
+    pub hint: Lazy<Hint>,
 }
 
 /// What a menu on the bar is about.
@@ -463,6 +468,8 @@ impl Controller {
             watches: RefCell::default(),
             done: RefCell::default(),
             numbers: RefCell::default(),
+            pairing: RefCell::default(),
+            hint: Lazy::new(mtm),
         }));
         CONTROLLER.with(|c| _ = c.set(app));
 
@@ -547,13 +554,20 @@ impl Controller {
         self.reread_unheard_titles();
         self.refresh();
         self.remember_windows();
+        self.follow_pairs();
         self.settle_dust();
         self.check_trash();
         if self.take_temperature() {
             self.update_items();
         }
         icons::clear_old();
-        let gone = [self.flyout.tidy(), self.map.tidy(), self.picker.tidy(), self.ghost.tidy()];
+        let gone = [
+            self.flyout.tidy(),
+            self.map.tidy(),
+            self.picker.tidy(),
+            self.ghost.tidy(),
+            self.hint.tidy(),
+        ];
         if gone.contains(&true) {
             give_memory_back();
         }
@@ -831,8 +845,10 @@ impl Controller {
         if another_app {
             self.settle_dust();
         }
+        self.follow_pairs();
         self.update_items();
         self.follow_numbers();
+        self.follow_switches();
         if before.apps != snapshot.apps || before.ax_trusted != snapshot.ax_trusted {
             self.listen_for_titles();
         }
@@ -863,7 +879,8 @@ impl Controller {
         for bar in self.bars() {
             let Some(display) = displays.iter().find(|d| d.id == bar.display) else { continue };
             if !bar.view.is_dragging() {
-                let apps = layout::items_for(display, &displays, &snapshot, &pins, pins_on);
+                let mut apps = layout::items_for(display, &displays, &snapshot, &pins, pins_on);
+                layout::arrange(&mut apps, &self.config.borrow().order);
                 let places = if shows_pins(display, pins_on) { &places } else { &jars };
                 let focused = snapshot.focused;
                 let buttons = Buttons::new(apps, focused, combine, warn, places, |item| {
@@ -871,6 +888,10 @@ impl Controller {
                         !item.minimized && !item.extra && self.launches.borrow().has(&item.key);
                     if item.running() {
                         self.mark(item, &snapshot);
+                        let here = |w: &Window| {
+                            layout::display_of(&w.bounds, &displays) == Some(display.id)
+                        };
+                        pairs::mark(item, &self.config.borrow().pairs, &snapshot, here);
                     }
                 });
                 bar.view.set_items(buttons);
@@ -948,8 +969,13 @@ impl Controller {
         self.flyout.existing()?.owner()
     }
 
+    pub fn has_flyout(&self) -> bool {
+        self.flyout_owner().is_some()
+    }
+
     /// Shows the flyout and asks for new previews.
     fn open_flyout(&self, display: DisplayId, item: &str) {
+        self.close_hint();
         self.update_titles();
         self.show_flyout(display, item);
         if !thumbnails::is_allowed() {
@@ -978,19 +1004,24 @@ impl Controller {
         thumbnails::capture(item.windows.iter().map(|w| shot(w.id)).collect());
     }
 
-    fn show_flyout(&self, display: DisplayId, id: &str) {
-        let screen = screens(self.mtm).into_iter().find(|(d, _)| d.id == display);
-        let button = self.view(display).and_then(|v| v.button(id));
-        let (Some((_, screen)), Some((item, frame))) = (screen, button) else {
-            self.hide_flyout();
-            return;
-        };
+    /// A button, and where it and its screen are, in AppKit screen coordinates.
+    pub fn button_place(&self, display: DisplayId, id: &str) -> Option<(Item, NSRect, NSRect)> {
+        let (_, screen) = screens(self.mtm).into_iter().find(|(d, _)| d.id == display)?;
+        let (item, frame) = self.view(display)?.button(id)?;
         let bar = bar_frame(&screen, self.config.borrow().height);
         let button = NSRect::new(
             NSPoint::new(bar.origin.x + frame.x, bar.origin.y),
             NSSize::new(frame.w, frame.h),
         );
-        self.flyout.get().show(display, &item, button, screen.frame(), thumbnails::is_allowed());
+        Some((item, button, screen.frame()))
+    }
+
+    fn show_flyout(&self, display: DisplayId, id: &str) {
+        let Some((item, button, screen)) = self.button_place(display, id) else {
+            self.hide_flyout();
+            return;
+        };
+        self.flyout.get().show(display, &item, button, screen, thumbnails::is_allowed());
     }
 
     fn show_preview(&self, id: WindowId, image: &Image) {
@@ -1030,7 +1061,9 @@ impl Controller {
         self.acknowledge(item);
         self.forget_number_press();
         let snapshot = self.snapshot.borrow().clone();
-        self.carry_out(display, item, layout::click(item, &snapshot));
+        let partner = self.partner(display, item, snapshot.focused);
+        let click = partner.map_or_else(|| layout::click(item, &snapshot), Click::Raise);
+        self.carry_out(display, item, click);
     }
 
     /// Does what a click or a number key on an app's button means.
@@ -1196,6 +1229,7 @@ impl Controller {
                 ),
             ],
         };
+        out.extend(self.pair_entries(windows));
         let others = self.others(display);
         for other in &others {
             let title = match others.len() {
@@ -1294,6 +1328,8 @@ impl Controller {
             }
             Action::ChooseSlice(window, display) => self.choose_slice(window, display),
             Action::RemoveSlice(id) => self.remove_slice(id),
+            Action::Pair(current, other) => self.toggle_pair(&current, &other),
+            Action::Unpair(id) => self.unpair(id),
             Action::Move { windows, from, to } => self.move_windows(&windows, from, to),
             Action::Swap(a, b) => self.swap_windows(a, b),
             Action::Sweep => self.sweep(),
@@ -1391,6 +1427,14 @@ impl Controller {
         });
     }
 
+    /// For changes that happen all the time and are no great loss.
+    pub fn save_at_quit(&self) {
+        // A higher number would put off a save that is already planned.
+        if self.unsaved.get() == 0 {
+            self.unsaved.set(1);
+        }
+    }
+
     fn save_now(&self) {
         if self.unsaved.take() > 0 {
             self.save();
@@ -1474,14 +1518,24 @@ impl Controller {
         self.update_settings();
     }
 
-    /// `order` lists the pins that were visible. Others, whose app is missing
-    /// at the moment, keep their place at the end.
-    pub fn reorder_pins(&self, order: Vec<String>) {
-        self.edit_pins(|pins| {
-            let rest: Vec<String> = pins.iter().filter(|k| !order.contains(k)).cloned().collect();
-            *pins = order;
-            pins.extend(rest);
-        });
+    /// An app was moved on a bar, which now has its apps in the order `shown`.
+    pub fn reorder_apps(&self, shown: &[String], moved: &str) {
+        let snapshot = self.snapshot.borrow().clone();
+        let order = {
+            let config = self.config.borrow();
+            let mut all: Vec<String> = vec![];
+            let pins = config.pins.iter().flatten();
+            for key in config.order.iter().chain(pins).chain(snapshot.apps.iter().map(|a| &a.key)) {
+                // Some keys only have a meaning while the app runs.
+                let gone = key.starts_with("pid:") && !snapshot.apps.iter().any(|a| a.key == *key);
+                if !gone && !all.contains(key) {
+                    all.push(key.clone());
+                }
+            }
+            layout::reordered(&all, shown, moved)
+        };
+        self.config.borrow_mut().order.clone_from(&order);
+        self.edit_pins(|pins| pins.sort_by_key(|pin| order.iter().position(|k| k == pin)));
     }
 
     fn hide_dock(&self) {

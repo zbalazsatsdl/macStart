@@ -6,6 +6,7 @@ use std::{env, fs, io};
 use serde::{Deserialize, Serialize};
 
 use crate::jars::Jar;
+use crate::pairs::Pair;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -159,6 +160,8 @@ pub struct Config {
     pub cobwebs: bool,
     /// Show how many tabs and windows an app has.
     pub counts: bool,
+    /// Suggest pairing windows that the user keeps switching between.
+    pub suggest_pairs: bool,
     /// Show the Trash next to the folders.
     pub trash: bool,
     /// Show a warning in the bar while the Accessibility permission is missing.
@@ -169,9 +172,15 @@ pub struct Config {
     /// Bundle identifiers of pinned apps. Missing until the first run, which
     /// copies them from the Dock.
     pub pins: Option<Vec<String>>,
+    /// The apps in the order that the user dragged them into, also those that are
+    /// not pinned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
     pub dock_backup: Option<DockBackup>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub jars: Vec<Jar>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<Pair>,
 }
 
 impl Default for Config {
@@ -199,12 +208,15 @@ impl Default for Config {
             heat: true,
             cobwebs: true,
             counts: true,
+            suggest_pairs: true,
             trash: true,
             warn_accessibility: true,
             folders: None,
             pins: None,
+            order: vec![],
             dock_backup: None,
             jars: vec![],
+            pairs: vec![],
         }
     }
 }
@@ -314,6 +326,7 @@ mod tests {
         let path = temp("roundtrip");
         let mut config = Config {
             pins: Some(vec!["com.apple.finder".into()]),
+            order: vec!["com.apple.Safari".into(), "com.apple.finder".into()],
             dock_backup: Some(DockBackup { autohide: Some(false), autohide_delay: None }),
             alignment: Alignment::Left,
             combine: Combine::WhenFull,
@@ -335,12 +348,24 @@ mod tests {
                     frame: crate::geometry::Rect::new(-1.5, 0.0, 10.0, 20.0),
                 }],
             }],
+            pairs: vec![Pair {
+                color: 3,
+                windows: vec![crate::pairs::Member {
+                    key: "a".into(),
+                    title: Some("localhost:3000".into()),
+                    pid: 1,
+                    window: 2,
+                }],
+            }],
             ..Default::default()
         };
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
         // Nothing may end up in the table before it.
         config.jars.clear();
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path), config);
+        config.pairs.clear();
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path), config);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();

@@ -26,10 +26,11 @@ use crate::app::{self, MenuFor};
 use crate::config::Config;
 use crate::geometry::Rect;
 use crate::layout::{
-    Buttons, Item, Kind, LABEL_GAP, Magnifier, PADDING, Row, SPACING, drop_index, move_pin,
-    numbered, pin_order, slice_frames, splits, text_room,
+    Buttons, Item, Kind, LABEL_GAP, Magnifier, PADDING, Row, SPACING, app_order, drop_index, mate,
+    move_app, numbered, slice_frames, splits, text_room,
 };
 use crate::model::{DisplayId, Window};
+use crate::pairs::DOTS;
 use crate::places::{self, Fate};
 use crate::platform::files;
 
@@ -152,6 +153,8 @@ struct ButtonLayers {
     cobweb: Layer,
     disc: Layer,
     line: Layer,
+    /// Have the colors of pairs of windows.
+    dots: [Layer; DOTS],
     label: Layer,
     /// The label as it was last drawn, so that it is only drawn when it changes.
     text: RefCell<Option<(Label, Picture)>>,
@@ -183,6 +186,7 @@ impl ButtonLayers {
             cobweb: Layer::on(root),
             disc: Layer::on(root),
             line: Layer::on(root),
+            dots: std::array::from_fn(|_| Layer::on(root)),
             label: Layer::on(root),
             text: RefCell::default(),
             badge: Layer::on(root),
@@ -207,6 +211,7 @@ impl ButtonLayers {
         ] {
             layer.order(z);
         }
+        self.dots.iter().for_each(|dot| dot.order(z));
     }
 }
 
@@ -282,8 +287,12 @@ pub struct Ivars {
     drag: RefCell<Option<Drag>>,
     /// The pressed icon is outside of the bar, on its way to another monitor.
     carrying: Cell<bool>,
+    /// The pressed icon has moved too far for a mere click.
+    lifted: Cell<bool>,
     /// An icon from another monitor would land here.
     target: Cell<bool>,
+    /// The button that a dragged icon would be paired with.
+    mate: RefCell<Option<String>>,
     /// Icons that jump.
     jumps: RefCell<HashMap<String, Jump>>,
     slices: RefCell<Vec<SliceView>>,
@@ -453,7 +462,9 @@ impl BarView {
             pressed: Cell::new(None),
             drag: RefCell::new(None),
             carrying: Cell::new(false),
+            lifted: Cell::new(false),
             target: Cell::new(false),
+            mate: RefCell::default(),
             jumps: RefCell::default(),
             slices: RefCell::default(),
             pictures: RefCell::default(),
@@ -757,6 +768,32 @@ impl BarView {
         }
     }
 
+    /// Marks the button that a dragged icon would be paired with.
+    pub fn set_mate(&self, id: Option<&str>) {
+        if self.ivars().mate.borrow().as_deref() != id {
+            self.ivars().mate.replace(id.map(str::to_owned));
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// The button of another app at a point in AppKit screen coordinates. `here`
+    /// tells whether the dragged item is one of this bar.
+    pub fn mate_at(&self, item: &Item, at: NSPoint, here: bool) -> Option<Item> {
+        let v = self.ivars();
+        let p = self.convertPoint_fromView(self.window()?.convertPointFromScreen(at), None);
+        if p.y < self.shelf_top() || p.y > self.bounds().size.height {
+            return None;
+        }
+        let frames = self.resting_frames();
+        // As for moving apps, the middle of the dragged icon counts.
+        let x = match v.drag.borrow().as_ref().filter(|_| here) {
+            Some(drag) => p.x - drag.grab + frames.get(drag.from)?.w / 2.0,
+            None => p.x,
+        };
+        let items = v.items.borrow();
+        mate(&frames, &items, item, x, here).map(|i| items[i].clone())
+    }
+
     fn position(&self, event: &NSEvent) -> NSPoint {
         self.convertPoint_fromView(event.locationInWindow(), None)
     }
@@ -959,17 +996,38 @@ impl BarView {
         }
     }
 
+    /// Whether a point is on the bar, or not far enough from it to leave it.
+    fn is_near(&self, p: NSPoint) -> bool {
+        let size = self.bounds().size;
+        Rect::new(0.0, self.shelf_top() - LEASH, size.width, size.height + LEASH).contains(p.x, p.y)
+    }
+
+    /// Whether a pressed icon follows the pointer along the bar without being able
+    /// to stay there. The others can be put in another order.
+    fn is_loose(&self, item: &Item, p: NSPoint) -> bool {
+        let v = self.ivars();
+        let Some((Hit::Button(from), _)) = v.pressed.get() else { return false };
+        let home = self.resting_frames().get(from).is_some_and(|f| p.x >= f.x && p.x < f.right());
+        v.lifted.get()
+            && !home
+            && !item.movable()
+            && app::controller().is_some_and(|app| app.can_pair(item))
+    }
+
     /// Hands the icon to the controller while it is outside of the bar, or over a
-    /// jar. Returns whether it is.
+    /// jar or another app. Returns whether it is.
     fn carry(&self, item: &Item, p: NSPoint) -> bool {
         let v = self.ivars();
         let Some(app) = app::controller() else { return false };
-        let size = self.bounds().size;
-        let near = Rect::new(0.0, self.shelf_top() - LEASH, size.width, size.height + LEASH);
+        let at = self.on_screen(p);
         let jar = self.jar_at(p).filter(|_| !item.windows.is_empty());
-        let away = jar.is_some() || (!near.contains(p.x, p.y) && app.can_carry(item));
+        let mate = app.mate_at(v.display, item, at).filter(|_| v.lifted.get() && jar.is_none());
+        let away = jar.is_some()
+            || mate.is_some()
+            || self.is_loose(item, p)
+            || (!self.is_near(p) && app.can_carry(item));
         if away {
-            app.carry(v.display, item, self.on_screen(p));
+            app.carry(v.display, item, at, mate.as_ref());
         } else if v.carrying.get() {
             app.stop_carrying();
         }
@@ -988,6 +1046,10 @@ impl BarView {
         let v = self.ivars();
         let x = p.x;
         let Some((Hit::Button(from), start)) = v.pressed.get() else { return };
+        if !v.lifted.get() && ((x - start).abs() >= DRAG_THRESHOLD || p.y < self.shelf_top()) {
+            v.lifted.set(true);
+            self.animate();
+        }
         let item = v.items.borrow().get(from).cloned();
         if item.is_some_and(|item| self.carry(&item, p)) {
             return;
@@ -995,8 +1057,8 @@ impl BarView {
         let frames = self.resting_frames();
         let Some(frame) = frames.get(from).copied() else { return };
         if v.drag.borrow().is_none() {
-            let pinned = v.items.borrow().get(from).is_some_and(Item::movable);
-            if !pinned || (x - start).abs() < DRAG_THRESHOLD {
+            let movable = v.items.borrow().get(from).is_some_and(Item::movable);
+            if !movable || (x - start).abs() < DRAG_THRESHOLD {
                 return;
             }
             v.drag.replace(Some(Drag { from, grab: (start - frame.x).clamp(0.0, frame.w), x }));
@@ -1009,7 +1071,7 @@ impl BarView {
             let center = x - drag.grab + frame.w / 2.0;
             let to = drop_index(&frames, &v.items.borrow(), drag.from, center);
             if to != drag.from {
-                move_pin(&mut v.items.borrow_mut(), drag.from, to);
+                move_app(&mut v.items.borrow_mut(), drag.from, to);
                 drag.from = to;
                 v.pressed.set(Some((Hit::Button(to), start)));
             }
@@ -1020,21 +1082,38 @@ impl BarView {
 
     fn released(&self, p: NSPoint) {
         let v = self.ivars();
+        let item = match v.pressed.get() {
+            Some((Hit::Button(i), _)) => v.items.borrow().get(i).cloned(),
+            _ => None,
+        };
+        // Depends on the drag that ends here.
+        let mate = item
+            .as_ref()
+            .filter(|_| v.carrying.get())
+            .and_then(|item| app::controller()?.mate_at(v.display, item, self.on_screen(p)));
+        let key = item.as_ref().map(|item| item.key.clone()).unwrap_or_default();
         let pressed = v.pressed.take();
         let dragged = v.drag.take().is_some();
         let carried = v.carrying.take();
+        v.lifted.set(false);
         self.refresh();
         let Some(app) = app::controller() else { return };
         if carried {
-            let item = match pressed {
-                Some((Hit::Button(i), _)) => v.items.borrow().get(i).cloned(),
-                _ => None,
-            };
             let landed = match item {
                 Some(item) if let Some((_, jar)) = self.jar_at(p) => {
                     app.stop_carrying();
                     app.fill_jar(jar, &item.windows);
                     true
+                }
+                Some(item) if let Some((display, mate)) = mate => {
+                    app.stop_carrying();
+                    app.pair_items(&item, display, &mate);
+                    true
+                }
+                // Only an icon that has left the bar can be thrown.
+                Some(_) if self.is_near(p) => {
+                    app.stop_carrying();
+                    false
                 }
                 Some(item) => app.drop_carried(v.display, &item, self.on_screen(p)),
                 None => {
@@ -1043,7 +1122,7 @@ impl BarView {
                 }
             };
             if landed || !dragged {
-                // Pins that were pushed aside on the way go back.
+                // Apps that were pushed aside on the way go back.
                 app.update_items();
                 self.point_at(Some(p));
                 self.animate();
@@ -1051,8 +1130,8 @@ impl BarView {
             }
         }
         if dragged {
-            let order = pin_order(&v.items.borrow());
-            app.reorder_pins(order);
+            let order = app_order(&v.items.borrow());
+            app.reorder_apps(&order, &key);
             self.point_at(Some(p));
             self.animate();
             return;
@@ -1095,7 +1174,8 @@ impl BarView {
             }
         };
         let pointed_at = matches!(v.hover.get(), Some(Hit::Button(_) | Hit::Separator));
-        let magnify = self.magnification() > 1.0 && pointed_at && !self.is_dragging();
+        let still = !self.is_dragging() && !v.lifted.get();
+        let magnify = self.magnification() > 1.0 && pointed_at && still;
         let mut zoom = v.zoom.get();
         step(&mut zoom, if magnify { 1.0 } else { 0.0 });
         v.zoom.set(zoom);
@@ -1311,6 +1391,11 @@ impl BarView {
             layers.back.hide();
         }
 
+        if v.mate.borrow().as_ref() == Some(&item.id) {
+            let accent = NSColor::controlAccentColor();
+            layers.plate.fill(plate, 5.0, &accent.colorWithAlphaComponent(0.6));
+        }
+
         let pressed = v.pressed.get().map(|p| p.0) == Some(Hit::Button(index));
         // One set of bitmaps for icons at rest, and a larger one for all that move.
         let moving = scale > 1.0 || pressed;
@@ -1399,11 +1484,19 @@ impl BarView {
         }
 
         if level.active > 0.0 {
-            let w = 16.0 * level.active;
+            let w = LINE * level.active;
             let line = Rect::new(plate.center().0 - w / 2.0, plate.bottom() - 3.0, w, 3.0);
             layers.line.fill(line, 1.5, &NSColor::controlAccentColor());
         } else {
             layers.line.hide();
+        }
+        for (i, dot) in layers.dots.iter().enumerate() {
+            if let Some(color) = item.dots.get(i) {
+                let place = dot_place(plate, level.active, i, item.dots.len());
+                dot.fill(place, DOT / 2.0, &draw::pair_color(*color));
+            } else {
+                dot.hide();
+            }
         }
 
         let room = text_room(frame.w, self.compact_width());
@@ -1478,6 +1571,19 @@ impl BarView {
             layers.number.hide();
         }
     }
+}
+
+/// The width of the line that marks the active app.
+const LINE: f64 = 16.0;
+/// The size of the dot that marks paired windows.
+const DOT: f64 = 5.0;
+
+/// Where one of the dots goes: next to each other below the icon, or on the right
+/// of the line of the active app.
+fn dot_place(plate: Rect, active: f64, index: usize, count: usize) -> Rect {
+    let before = index as f64 - (count - 1) as f64 / 2.0 * (1.0 - active);
+    let x = plate.center().0 + active * (LINE + DOT + 3.0) / 2.0 + before * (DOT + 2.0);
+    Rect::new(x - DOT / 2.0, plate.bottom() - 1.5 - DOT / 2.0, DOT, DOT)
 }
 
 /// Where the count goes: at the lower left corner of the icon, away from the
@@ -1654,6 +1760,17 @@ mod tests {
         assert!(place.bottom() < 44.0, "above the line of the active app");
         let small = count_place(Rect::new(4.0, 10.0, 28.0, 28.0), 2.0, (17.0, 14.0), 1.0);
         assert_eq!(small.x, 2.0);
+    }
+
+    #[test]
+    fn a_dot_makes_way_for_the_line_of_the_active_app() {
+        let plate = Rect::new(2.0, 4.0, 40.0, 40.0);
+        assert_eq!(dot_place(plate, 0.0, 0, 1).center().0, 22.0);
+        assert_eq!(dot_place(plate, 0.0, 1, 3).center().0, 22.0);
+        assert_eq!(dot_place(plate, 0.0, 0, 2).center().0, 18.5);
+        let beside = dot_place(plate, 1.0, 0, 1);
+        assert!(beside.x > 22.0 + LINE / 2.0 && beside.right() < plate.right());
+        assert!(beside.bottom() < 48.0);
     }
 
     #[test]

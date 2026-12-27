@@ -4,6 +4,7 @@ pub mod bar;
 pub mod draw;
 pub mod flyout;
 pub mod ghost;
+pub mod hint;
 pub mod icons;
 pub mod layers;
 pub mod lazy;
@@ -69,6 +70,18 @@ fn glass_panel(
     root.addSubview(content);
     panel.setContentView(Some(&root));
     (panel, back)
+}
+
+/// Where a panel of this size goes: above a button, but not off the screen. All in
+/// AppKit screen coordinates.
+fn above(button: NSRect, screen: NSRect, (w, h): (f64, f64)) -> NSRect {
+    const GAP: f64 = 8.0;
+    let center = button.origin.x + button.size.width / 2.0;
+    let left = screen.origin.x + GAP;
+    let right = screen.origin.x + screen.size.width - GAP - w;
+    let x = (center - w / 2.0).min(right).max(left).round();
+    let y = button.origin.y + button.size.height + GAP;
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
 /// Sets a panel up to show nothing but its content, on top of everything and

@@ -12,10 +12,10 @@ use objc2_app_kit::{
     NSColor, NSEvent, NSFont, NSImage, NSPanel, NSTextAlignment, NSTrackingArea,
     NSTrackingAreaOptions, NSView,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect};
 
 use super::lazy::Panel;
-use super::{Glass, draw, glass_panel, icons};
+use super::{Glass, above, draw, glass_panel, icons};
 use crate::app;
 use crate::geometry::Rect;
 use crate::layout::Item;
@@ -90,13 +90,8 @@ impl Flyout {
         previews: bool,
     ) {
         let max_width = screen.size.width - 2.0 * GAP;
-        let (w, h) = self.view.set_content(item, previews, max_width);
-        let center = button.origin.x + button.size.width / 2.0;
-        let left = screen.origin.x + GAP;
-        let right = screen.origin.x + screen.size.width - GAP - w;
-        let x = (center - w / 2.0).min(right).max(left).round();
-        let y = button.origin.y + button.size.height + GAP;
-        self.panel.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), true);
+        let size = self.view.set_content(item, previews, max_width);
+        self.panel.setFrame_display(above(button, screen, size), true);
         self.panel.invalidateShadow();
         self.panel.orderFrontRegardless();
         self.open.replace(Some((display, item.id.clone())));
@@ -129,6 +124,8 @@ struct Content {
     name: String,
     path: Option<String>,
     windows: Vec<Window>,
+    /// The paired ones, and the color of each pair.
+    paired: Vec<(WindowId, usize)>,
     plan: Plan,
 }
 
@@ -250,6 +247,7 @@ impl FlyoutView {
             name: item.name.clone(),
             path: item.path.clone(),
             windows: item.windows.clone(),
+            paired: item.paired.clone(),
             plan,
         }));
         self.setNeedsDisplay(true);
@@ -298,6 +296,11 @@ impl FlyoutView {
                 draw::fill(card.inset(1.0, 1.0), 5.0, &label.colorWithAlphaComponent(0.1));
             }
             icon(16.0, Rect::new(card.x + 8.0, card.y + 9.0, 16.0, 16.0));
+            if let Some((_, color)) = c.paired.iter().find(|(id, _)| *id == window.id) {
+                let dot = Rect::new(card.x + 18.0, card.y + 19.0, 8.0, 8.0);
+                draw::fill(dot, 4.0, &draw::pair_color(*color));
+                draw::outline(dot, 4.0, &NSColor::whiteColor());
+            }
             let title = window.title.as_deref().unwrap_or(&c.name);
             let line = Rect::new(card.x + 30.0, card.y, card.w - 60.0, 34.0);
             let color =

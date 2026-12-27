@@ -63,6 +63,10 @@ pub struct Item {
     /// Another button of this app comes first, and carries what concerns the
     /// whole app, so that it does not show once for every window.
     pub extra: bool,
+    /// Which of the windows are paired with others, and the color of each pair.
+    pub paired: Vec<(WindowId, usize)>,
+    /// The colors of the dots below the icon.
+    pub dots: Vec<usize>,
 }
 
 impl Item {
@@ -88,6 +92,8 @@ impl Item {
             contents: vec![],
             label: None,
             extra: false,
+            paired: vec![],
+            dots: vec![],
         }
     }
 
@@ -129,9 +135,9 @@ impl Item {
         (count > 1).then_some(count)
     }
 
-    /// Pins can be put in another order.
+    /// Apps can be put in another order.
     pub fn movable(&self) -> bool {
-        self.pinned && !self.minimized && !self.beside_folders()
+        self.kind == Kind::App && !self.minimized && !self.beside_folders()
     }
 
     /// The predefined apps have a fixed place next to the folders once they are
@@ -255,6 +261,29 @@ pub fn items_for(
     items
 }
 
+/// Puts the buttons of apps in the order that the user has chosen. Apps that are not
+/// part of it follow in the order that they had. Minimized windows stay at the end.
+pub fn arrange(items: &mut [Item], order: &[String]) {
+    let place = |key: &str| order.iter().position(|k| k == key).unwrap_or(usize::MAX);
+    items.sort_by_key(|i| (i.minimized, place(&i.key)));
+}
+
+/// The order of all apps after one of them was moved on a bar, which now shows them
+/// in the order `shown`. It goes no further than it has to, and all others stay in
+/// the order that they had, also those that only other bars show.
+pub fn reordered(all: &[String], shown: &[String], moved: &str) -> Vec<String> {
+    let place = |all: &[String], key: &str| all.iter().position(|k| k == key);
+    let mut out = all.to_vec();
+    let (Some(from), Some(i)) = (place(all, moved), place(shown, moved)) else { return out };
+    let before = shown[..i].iter().rev().find_map(|k| place(all, k)).filter(|p| *p > from);
+    let after = shown[i + 1..].iter().find_map(|k| place(all, k)).filter(|p| *p < from);
+    if let Some(to) = before.or(after) {
+        let key = out.remove(from);
+        out.insert(to, key);
+    }
+    out
+}
+
 /// The same buttons, but with one for each window in place of those of apps that
 /// have windows here. They stay together, oldest window first.
 pub fn split(items: &[Item], focused: Option<WindowId>) -> Vec<Item> {
@@ -326,8 +355,8 @@ impl Buttons {
     }
 }
 
-/// The pins in the order of their buttons. An app with several buttons counts once.
-pub fn pin_order(items: &[Item]) -> Vec<String> {
+/// The apps in the order of their buttons. One with several buttons counts once.
+pub fn app_order(items: &[Item]) -> Vec<String> {
     let mut order: Vec<String> = vec![];
     for item in items.iter().filter(|i| i.movable()) {
         if !order.contains(&item.key) {
@@ -430,6 +459,15 @@ impl Press {
     }
 }
 
+/// The window in front, counting a press that the snapshot does not show yet.
+pub fn in_front(snapshot: &Snapshot, last: Option<&Press>) -> Option<WindowId> {
+    match last {
+        Some(last) if last.minimized => snapshot.focused.filter(|f| *f != last.window),
+        Some(last) => Some(last.window),
+        None => snapshot.focused,
+    }
+}
+
 /// What a number key does. It is like a click, except that it goes through the
 /// windows of a button one by one instead of asking which one is meant. `last`
 /// is the press that the snapshot does not show yet.
@@ -444,11 +482,7 @@ pub fn press(item: &Item, snapshot: &Snapshot, last: Option<&Press>) -> Click {
             _ => click(item, snapshot),
         };
     }
-    let focused = match last {
-        Some(last) if last.minimized => snapshot.focused.filter(|f| *f != last.window),
-        Some(last) => Some(last.window),
-        None => snapshot.focused,
-    };
+    let focused = in_front(snapshot, last);
     let of_item = |id: WindowId| windows.iter().position(|w| w.id == id);
     let next = match focused.and_then(of_item) {
         Some(i) => (i + 1) % windows.len(),
@@ -736,8 +770,8 @@ fn group(items: &[Item], i: usize) -> (usize, usize) {
     (first, last)
 }
 
-/// Where a pin lands when the button at `from` is dragged so that its center is
-/// at `x`. Only pinned buttons can be displaced, and those of one app stay
+/// Where an app lands when the button at `from` is dragged so that its center is
+/// at `x`. Only other apps can be displaced, and the buttons of one app stay
 /// together.
 pub fn drop_index(frames: &[Rect], items: &[Item], from: usize, x: f64) -> usize {
     let (first, last) = group(items, from);
@@ -769,8 +803,20 @@ pub fn drop_index(frames: &[Rect], items: &[Item], from: usize, x: f64) -> usize
     start + (from - first)
 }
 
+/// The button of another app at `x`, which `item` would be paired with if it was
+/// let go there. The apps of one bar can also be put in another order (`reorders`),
+/// so only the middle of a button counts there.
+pub fn mate(frames: &[Rect], items: &[Item], item: &Item, x: f64, reorders: bool) -> Option<usize> {
+    let i = frames.iter().position(|f| x >= f.x && x < f.right())?;
+    let other = items.get(i)?;
+    let edge = if reorders && item.movable() && other.movable() { 0.25 } else { 0.0 };
+    let middle = frames[i].inset(frames[i].w * edge, 0.0);
+    let apps = item.kind == Kind::App && other.kind == Kind::App && item.key != other.key;
+    (apps && x >= middle.x && x < middle.right()).then_some(i)
+}
+
 /// Moves the button at `from` to `to`, together with the others of its app.
-pub fn move_pin(items: &mut [Item], from: usize, to: usize) {
+pub fn move_app(items: &mut [Item], from: usize, to: usize) {
     let (first, last) = group(items, from);
     let size = last - first + 1;
     if to > from {
@@ -934,7 +980,7 @@ mod tests {
         assert_eq!(one[4].windows.iter().map(|w| w.id).collect::<Vec<_>>(), [4, 5]);
         assert_eq!(one[3].badge.as_deref(), Some("1"));
         assert!(one[1].badge.is_some() && one[4].badge.is_none());
-        assert!(one[0].movable() && !one[2].movable());
+        assert!(one[0].movable() && one[1].movable() && !one[2].movable());
         assert_eq!(click(&one[0], &s), Click::Open);
         assert_eq!(click(&one[3], &s), Click::Raise(s.windows[1].clone()));
         assert_eq!(click(&one[4], &s), Click::ChooseWindow);
@@ -1005,7 +1051,7 @@ mod tests {
         );
         assert_eq!(splits(&items), [4, 5], "they share the section of the folders");
         assert!(items[6].open && !items[6].movable());
-        assert_eq!(pin_order(&items), ["p", "q"]);
+        assert_eq!(app_order(&items), ["p", "q", "a"], "Photos has a fixed place");
         let labeled = bar(&pins, Combine::Never);
         assert_eq!(ids(&labeled)[5..8], ["jar 1", "window 2", "window 3"]);
         assert_eq!(splits(&labeled), [4, 5]);
@@ -1172,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_moves_pins_only_among_pins() {
+    fn dragging_moves_apps_only_among_apps() {
         let d = displays();
         let s = Snapshot {
             apps: vec![app(1, "x")],
@@ -1182,9 +1228,82 @@ mod tests {
         let items = items_for(&d[0], &d, &s, &[pin("a"), pin("b"), pin("c")], PinsOn::AllMonitors);
         let frames = button_frames(4, &[], BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
         assert_eq!(drop_index(&frames, &items, 0, frames[2].center().0 + 1.0), 2);
-        assert_eq!(drop_index(&frames, &items, 0, 9999.0), 2);
-        assert_eq!(drop_index(&frames, &items, 2, 0.0), 0);
+        assert_eq!(drop_index(&frames, &items, 0, 9999.0), 3, "also past one that just runs");
+        assert_eq!(drop_index(&frames, &items, 3, 0.0), 0, "and the other way round");
         assert_eq!(drop_index(&frames, &items, 1, frames[1].center().0 + 5.0), 1);
+        let items = furnish(items, false, &[Item::trash(false)]);
+        let frames = button_frames(6, &[], BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
+        assert_eq!(drop_index(&frames, &items, 2, 0.0), 1, "the launcher stays first");
+        assert_eq!(drop_index(&frames, &items, 2, 9999.0), 4, "and the Trash last");
+    }
+
+    #[test]
+    fn apps_keep_the_order_that_the_user_has_chosen() {
+        let d = displays();
+        let strings = |keys: &[&str]| -> Vec<String> { keys.iter().map(|k| (*k).into()).collect() };
+        let minimized = Window { minimized: true, ..window(4, 1, 0.0) };
+        let s = Snapshot {
+            apps: vec![app(1, "x"), app(2, "y"), app(3, "z")],
+            windows: vec![window(1, 1, 0.0), window(2, 2, 0.0), window(3, 3, 0.0), minimized],
+            ..Default::default()
+        };
+        let order = |order: &[&str]| {
+            let mut items = items_for(&d[0], &d, &s, &[pin("a"), pin("b")], PinsOn::AllMonitors);
+            arrange(&mut items, &strings(order));
+            items.into_iter().map(|i| i.id).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&[]), ["a", "b", "x", "y", "z", "minimized x"], "as before");
+        assert_eq!(order(&["y", "a", "gone", "x"]), ["y", "a", "x", "b", "z", "minimized x"]);
+
+        // The bar shows neither q nor r, and w has just quit.
+        let all = strings(&["a", "q", "x", "r", "y"]);
+        let after = |shown: &[&str], moved| reordered(&all, &strings(shown), moved);
+        assert_eq!(after(&["y", "w", "a", "x"], "y"), ["y", "a", "q", "x", "r"]);
+        assert_eq!(after(&["a", "y", "x"], "y"), ["a", "q", "y", "x", "r"]);
+        assert_eq!(after(&["x", "w", "a", "y"], "a"), ["q", "x", "a", "r", "y"]);
+        assert_eq!(after(&["x", "y", "a"], "a"), ["q", "x", "r", "y", "a"]);
+        assert_eq!(after(&["a", "x", "y"], "x"), all, "it came back to its place");
+        assert_eq!(after(&["a", "x", "y"], "w"), all);
+    }
+
+    #[test]
+    fn every_other_app_can_be_displaced_by_one_step() {
+        let d = displays();
+        let s = Snapshot::default();
+        let items = items_for(&d[0], &d, &s, &[pin("a"), pin("b")], PinsOn::AllMonitors);
+        let frames = button_frames(2, &[], BUTTON_WIDTH, 1000.0, 48.0, Alignment::Left);
+        // Up to the middle half of the other button nothing moves, then it is a
+        // pair, and after that they trade places.
+        let at = |share: f64| {
+            let x = frames[1].x + share * frames[1].w;
+            (mate(&frames, &items, &items[0], x, true), drop_index(&frames, &items, 0, x))
+        };
+        assert_eq!((at(0.2), at(0.4).0, at(0.6).0), ((None, 0), Some(1), Some(1)));
+        assert_eq!(at(0.8), (None, 1));
+    }
+
+    #[test]
+    fn an_icon_let_go_on_another_app_is_paired_and_between_apps_it_is_moved() {
+        let d = displays();
+        let s = Snapshot {
+            apps: vec![app(1, "x"), app(2, "y")],
+            windows: vec![window(1, 1, 0.0), window(2, 2, 0.0)],
+            ..Default::default()
+        };
+        let apps = items_for(&d[0], &d, &s, &[pin("a"), pin("b")], PinsOn::AllMonitors);
+        let items = furnish(apps, false, &[Item::trash(false)]);
+        assert_eq!(keys(&items), ["", "a", "b", "x", "y", ""]);
+        let frames = button_frames(6, &[], 40.0, 1000.0, 48.0, Alignment::Left);
+        let at = |i: usize, share: f64| frames[i].x + share * frames[i].w;
+        let mate = |from: usize, x, here| mate(&frames, &items, &items[from], x, here);
+        assert_eq!(mate(1, at(2, 0.5), true), Some(2));
+        assert_eq!((mate(1, at(2, 0.1), true), mate(1, at(2, 0.9), true)), (None, None));
+        assert_eq!(mate(1, at(2, 0.1), false), Some(2), "it comes from another bar");
+        assert_eq!(mate(3, at(4, 0.1), true), None, "running apps have an order, too");
+        assert_eq!(mate(3, at(1, 0.5), true), Some(1));
+        assert_eq!(mate(3, at(3, 0.5), true), None, "itself");
+        assert_eq!((mate(3, at(0, 0.5), true), mate(3, at(5, 0.5), true)), (None, None));
+        assert_eq!(mate(3, 999.0, true), None);
     }
 
     /// An app with three windows and one with a single window, both pinned or
@@ -1413,27 +1532,27 @@ mod tests {
     }
 
     #[test]
-    fn several_buttons_of_one_pin_move_together_and_count_once() {
+    fn several_buttons_of_one_app_move_together_and_count_once() {
         let (s, apps) = several(&[pin("x"), pin("a"), pin("y")]);
         let items = split(&apps, s.focused);
         let start = ["x", "window 3", "window 5", "window 7", "y", "window 4"];
         assert_eq!(ids(&items), start);
-        assert_eq!(pin_order(&items), ["x", "a", "y"]);
+        assert_eq!(app_order(&items), ["x", "a", "y", "b"]);
         let row = row(2000.0, Alignment::Left);
         let drag = |items: &mut Vec<Item>, from: usize, x: f64| {
             let to = drop_index(&row.frames(items), items, from, x);
             if to != from {
-                move_pin(items, from, to);
+                move_app(items, from, to);
             }
             to
         };
         // The middle button of the group, pulled to either end.
-        for (x, to, order) in [(-500.0, 1, ["a", "x", "y"]), (5000.0, 3, ["x", "y", "a"])] {
+        for (x, to, order) in [(-500.0, 1, ["a", "x", "y", "b"]), (5000.0, 4, ["x", "y", "b", "a"])]
+        {
             let mut moved = items.clone();
             assert_eq!(drag(&mut moved, 2, x), to);
             assert_eq!(moved[to].id, "window 5");
-            assert_eq!(pin_order(&moved), order);
-            assert_eq!(moved.last().unwrap().id, "window 4", "not pinned");
+            assert_eq!(app_order(&moved), order);
         }
         // A single pin jumps over the whole group or not at all.
         let frames = row.frames(&items);

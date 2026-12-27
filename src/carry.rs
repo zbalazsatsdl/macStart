@@ -142,9 +142,15 @@ impl Controller {
         app::displays(self.mtm).into_iter().filter(|d| d.id != than).collect()
     }
 
-    /// An icon is being dragged outside of its bar. `at` is in AppKit screen
-    /// coordinates.
-    pub fn carry(&self, from: DisplayId, item: &Item, at: NSPoint) {
+    /// An icon is being dragged outside of its bar or over other icons. `at` is in
+    /// AppKit screen coordinates. `mate` is the button that it would be paired with.
+    pub fn carry(
+        &self,
+        from: DisplayId,
+        item: &Item,
+        at: NSPoint,
+        mate: Option<&(DisplayId, Item)>,
+    ) {
         self.close_flyout();
         self.flight.set(self.flight.get() + 1);
         {
@@ -153,10 +159,19 @@ impl Controller {
             trail.retain(|(t, _)| now - *t <= MOMENT);
             trail.push((now, at));
         }
-        self.ghost.get().show(item, at, self.config.borrow().icon_size * 1.3);
-        let target = self.display_at(at).filter(|d| *d != from);
+        let size = self.config.borrow().icon_size;
+        if mate.is_some() {
+            // Out of the way, so that the other icon can be seen.
+            let aside = NSPoint::new(at.x, at.y + size * 0.7);
+            self.ghost.get().show(item, aside, size * 0.8);
+        } else {
+            self.ghost.get().show(item, at, size * 1.3);
+        }
+        let target = self.display_at(at).filter(|d| *d != from && mate.is_none());
         for bar in self.bars() {
             bar.view.set_target(Some(bar.display) == target);
+            let mate = mate.filter(|(display, _)| *display == bar.display);
+            bar.view.set_mate(mate.map(|(_, item)| item.id.as_str()));
         }
     }
 
@@ -167,6 +182,7 @@ impl Controller {
         }
         for bar in self.bars() {
             bar.view.set_target(false);
+            bar.view.set_mate(None);
         }
     }
 

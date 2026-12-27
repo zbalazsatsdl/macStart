@@ -14,14 +14,15 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
 
 use crate::app;
 use crate::config::Config;
-use crate::layout::{Buttons, Kind, items_for, shows_pins};
-use crate::model::{Display, Snapshot};
+use crate::layout::{Buttons, Kind, arrange, display_of, items_for, shows_pins};
+use crate::model::{Display, Snapshot, Window};
 use crate::platform::dock;
 use crate::platform::worker::{Observation, Worker};
 use crate::ui::bar::BarView;
 use crate::ui::flyout::FlyoutView;
+use crate::ui::hint::{self, HintView};
 use crate::ui::settings::{SettingsWindow, Status};
-use crate::{jars, places};
+use crate::{jars, pairs, places};
 
 fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Buttons)>) {
     let config = Config::load(&Config::path());
@@ -39,11 +40,15 @@ fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Buttons)>) {
     let bars = displays
         .iter()
         .map(|d| {
-            let apps = items_for(d, &displays, &snapshot, &pins, config.pins_on);
+            let mut apps = items_for(d, &displays, &snapshot, &pins, config.pins_on);
+            arrange(&mut apps, &config.order);
             let places = if shows_pins(d, config.pins_on) { &places } else { &jars };
             let warn = config.warn_accessibility && !snapshot.ax_trusted;
             let buttons =
-                Buttons::new(apps, snapshot.focused, config.combine, warn, places, |_| {});
+                Buttons::new(apps, snapshot.focused, config.combine, warn, places, |item| {
+                    let here = |w: &Window| display_of(&w.bounds, &displays) == Some(d.id);
+                    pairs::mark(item, &config.pairs, &snapshot, here);
+                });
             (d.clone(), buttons)
         })
         .collect();
@@ -89,11 +94,13 @@ pub fn dump(mtm: MainThreadMarker) {
             let count = item.count().filter(|_| config.counts);
             let count = count.map(|n| format!(" ({n} open)")).unwrap_or_default();
             let labeled = if item.label.is_some() { " (labeled)" } else { "" };
-            println!("  {state:<9} {}{badge}{count}{labeled}", item.name);
+            let dots: String = item.dots.iter().map(|color| format!(" (dot {color})")).collect();
+            println!("  {state:<9} {}{badge}{count}{labeled}{dots}", item.name);
             for w in item.windows {
                 let b = w.bounds;
+                let pair = item.paired.iter().find(|(id, _)| *id == w.id);
                 println!(
-                    "              #{} {}x{} at {},{}{}{} {}",
+                    "              #{} {}x{} at {},{}{}{}{} {}",
                     w.id,
                     b.w,
                     b.h,
@@ -101,6 +108,7 @@ pub fn dump(mtm: MainThreadMarker) {
                     b.y,
                     if w.minimized { " minimized" } else { "" },
                     if w.tabs > 0 { format!(" tabs: {}", w.tabs) } else { String::new() },
+                    pair.map(|(_, color)| format!(" pair: {color}")).unwrap_or_default(),
                     w.title.unwrap_or_default()
                 );
             }
@@ -108,8 +116,8 @@ pub fn dump(mtm: MainThreadMarker) {
     }
 }
 
-/// Draws every bar, also with its number keys, the flyout with the most windows
-/// and the settings window to PNG files.
+/// Draws every bar, also with its number keys, the flyout with the most windows,
+/// the suggestion of a pair and the settings window to PNG files.
 pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(dir)?;
     NSApplication::sharedApplication(mtm);
@@ -147,6 +155,16 @@ pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::erro
                 )?;
             }
         }
+        let view = HintView::new(mtm);
+        let row = |path: &str, title: &str| hint::Row {
+            path: Some(path.to_owned()),
+            title: title.to_owned(),
+        };
+        view.set_rows([
+            row("/System/Applications/TextEdit.app", "Storefront"),
+            row("/System/Applications/Preview.app", "A window with a title that is far too long"),
+        ]);
+        save(mtm, &view, hint::SIZE, &appearance, &dir.join(format!("hint-{look}.png")))?;
         save_settings(mtm, &config, &appearance, dir, look)?;
     }
     Ok(())

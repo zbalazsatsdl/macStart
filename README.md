@@ -21,7 +21,7 @@ While Accessibility is missing, a warning sign shows in the bar. Click it to ope
 
 | Permission | Needed for | Without it |
 |---|---|---|
-| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; counting tabs; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; window jars; going back to earlier layouts; showing the numbers while the modifiers of the number keys are held | clicks act on whole apps, and which apps are minimized is a guess; the number keys work, but no numbers show |
+| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; counting tabs; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; window jars; window pairs; going back to earlier layouts; showing the numbers while the modifiers of the number keys are held | clicks act on whole apps, and which apps are minimized is a guess; the number keys work, but no numbers show |
 | Automation of Finder (optional) | emptying the Trash | empty it in Finder |
 | Folders such as Downloads (optional) | listing what is new in them | they still open in Finder |
 | Screen Recording (optional) | live previews in the flyout; telling when a window is done; pinning pieces of windows | a list of windows |
@@ -37,13 +37,15 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 | Click an app with several windows here | shows them to choose from |
 | Click the labeled button of a window | raises it, or minimizes it if it is already in front; a minimized one is restored |
 | Click a minimized app, after the separator | restores its window, or shows them to choose from if there are several |
+| Click an app while its window is paired with the one in front | goes to that window |
+| Drag an app onto another app | pairs their windows, on any monitor |
 | Click an app with no window here | opens it, or brings it forward if it is running |
 | Point at an app | magnifies it, like the Dock, and shows its windows; each can be closed from there |
 | Click a folder | lists the 20 things that were added to it last |
 | Click the Trash | opens it in Finder; right-click to empty it |
 | Drop files on a folder or the Trash | moves them there; onto another volume they are copied, as in Finder |
-| Drag a pinned app | reorders the pins; several buttons of one app move together |
-| Drag an app to another monitor | moves its windows there; a labeled button takes only its own window |
+| Drag an app along the bar | changes its place, whether it is pinned or not; several buttons of one app move together |
+| Drag an app to another monitor | moves its windows there, unless you let go on an app; a labeled button takes only its own window |
 | Throw an app at another monitor | the same, without going all the way |
 | Click a jar | brings its windows back to where they were, or puts them away again |
 | Drag an app onto a jar | puts its windows from this monitor in the jar |
@@ -61,6 +63,7 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 - An app that runs without any window (often Finder) has no monitor, so it appears on the primary one.
 - An icon bounces while its app is starting.
 - Pinned apps, folders and the Trash appear on every bar. This can be limited to the primary monitor. The MacStart button is always on every bar.
+- Pinned apps come first, then the others in the order in which they were started, until you drag them into another order. The order is the same on all monitors, and an app that was quit comes back to its place.
 - **Always show** in the settings pins System Settings or Photos. Their icons have a fixed place just left of the folders and the Trash, also while the apps run. The box is also checked if you pinned the app yourself, and unchecking it unpins the app.
 - The first folders are those in the Dock, or Downloads if there are none. Right-click one to remove it or to add another.
 - The bar does not cover full-screen apps.
@@ -107,6 +110,22 @@ A jar puts a group of windows away into one icon, for example everything that be
 - Jars show on every bar. Right-click one to take single windows out, rename it, or break it, which brings its windows back and removes the jar.
 - If an app was quit in the meantime, the jar opens it again and moves its windows into place. Which documents it shows is up to the app. A window that was closed while its app kept running does not come back.
 - Jars survive a restart. For that, the titles and places of their windows are in the settings file.
+
+### Window pairs
+
+Pair the windows that belong together, such as the editor of a project and the browser window that shows it. While one of them is in front, a click on the app of the other goes to that very window. So the same Chrome icon opens another window for each project, and the icon of the editor leads back to the right one.
+
+To pair two windows, drag the icon of one app onto the icon of the other, on the same bar or on that of another monitor. The other icon lights up when it is hit. If an app has several windows and none of them is in front, a menu asks which one is meant. **Unpair** in the menu of an app parts them, and **Pair With…** pairs a window with the one in front.
+
+- A pair has a color. Its dot shows on the windows above the bar and below the icons of their apps. While a paired window is in front, the icons that a click leads through have only the dot of that pair.
+- Icons can also be dragged into another order. Let go on the middle of another icon to pair them. Go past its middle, and the two trade places.
+- More windows can join, such as a terminal. A window is in one pair at a time, and only windows of different apps can be paired. If several windows of the clicked app are in the pair, the one that was in front last is meant.
+- Everything else works as before: the app that you are in, windows without a pair, and labeled buttons, which stand for their own window. Point at an icon to choose any of its windows.
+- A minimized partner is restored. A partner on another monitor is meant only if the app has no window on this one.
+- The number keys go to the partner first, and then on through the other windows.
+- When you keep switching between the same two windows, six times within ten minutes, MacStart suggests pairing them, once. It does so only if one of the apps has several windows. This can be turned off.
+- Pairs survive a restart. For that, the titles of their windows are in the settings file. If an app was quit, its window is found again by its title, unless several have the same one. Closing a window while its app keeps running takes it out of the pair.
+- In apps where macOS treats each tab as a window of its own, such as Terminal, a pair belongs to the tab.
 
 ### Heat and cobwebs
 
@@ -166,6 +185,7 @@ Right-click an app or an empty part of the bar and choose **MacStart Settings…
 | Busy apps glow | on | |
 | Cobwebs on forgotten apps | on | needs a time after which unused icons fade |
 | Count tabs and windows | on | the gray numbers; the red badges stay |
+| Suggest windows to pair | on | asks when you keep switching between the same two windows; pairs work either way |
 
 The window also has the pins, zoomed windows, macOS Dock, login and permission settings. Everything is stored in `~/Library/Application Support/MacStart/config.toml`.
 
@@ -180,7 +200,7 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `platform/dock.rs`, `platform/files.rs`, `platform/thumbnails.rs` | The macOS Dock, folders and the Trash, and pictures of windows. |
 | `platform/cpu.rs` | How much processor time each process has used. |
 | `platform/hotkeys.rs` | Shortcuts that work in every app, through Carbon's hot keys. They need no permission. |
-| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs`, `numbers.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
+| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs`, `numbers.rs`, `pairs.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
 | `ui/` | The bar, flyout, menus and settings window, made with AppKit. |
 | `app.rs` | The controller that ties them together. |
 

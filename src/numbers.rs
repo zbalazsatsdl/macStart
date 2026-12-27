@@ -219,7 +219,9 @@ impl Controller {
         let last = last
             .filter(|(press, at)| at.elapsed() < FORGET && press.is_ahead_of(&snapshot))
             .map(|(press, _)| press);
-        let click = layout::press(&item, &snapshot, last.as_ref());
+        let partner = self.partner(display, &item, layout::in_front(&snapshot, last.as_ref()));
+        let click = partner
+            .map_or_else(|| layout::press(&item, &snapshot, last.as_ref()), layout::Click::Raise);
         let press = Press::after(&click, last, &snapshot);
         self.numbers.borrow_mut().press = press.map(|press| (press, Instant::now()));
         self.carry_out(display, &item, click);
