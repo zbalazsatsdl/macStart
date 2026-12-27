@@ -14,9 +14,9 @@ use objc2::{
 use objc2_app_kit::{
     NSColor, NSColorSpace, NSDragOperation, NSDraggingInfo, NSEvent, NSEventPhase, NSFont,
     NSGlassEffectView, NSPanel, NSPasteboardTypeFileURL, NSTextAlignment, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWorkspace,
+    NSTrackingAreaOptions, NSView, NSWindowOcclusionState, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSURL};
+use objc2_foundation::{NSArray, NSPoint, NSProcessInfo, NSRect, NSSize, NSURL};
 use objc2_quartz_core::CALayer;
 
 use super::icons::Picture;
@@ -68,6 +68,12 @@ impl Bar {
 
     pub fn close(&self) {
         self.panel.close();
+    }
+
+    /// Whether any of it shows. It does not in front of a full-screen window, or
+    /// while the screen is locked.
+    pub fn is_seen(&self) -> bool {
+        self.panel.occlusionState().contains(NSWindowOcclusionState::Visible)
     }
 }
 
@@ -312,6 +318,8 @@ const LEASH: f64 = 16.0;
 /// Trackpad scrolling, in points, for one step back in time.
 const SCROLL_STEP: f64 = 40.0;
 const FRAME_TIME: Duration = Duration::from_millis(16);
+/// How much closer things get to where they belong with each frame.
+const STEP: f64 = 0.3;
 
 define_class!(
     // SAFETY: overrides keep NSView's contracts; no Drop impl.
@@ -820,13 +828,19 @@ impl BarView {
         self.setNeedsDisplay(true);
         let Some(glass) = self.ivars().glass.get() else { return };
         let opacity = opacity(&self.ivars().config.borrow());
+        // Glass is computed anew whenever something behind it changes, also if the
+        // shelf hides all of it.
+        let hidden = opacity == 0.0 || opacity == 1.0;
+        glass.setHidden(hidden);
+        if hidden {
+            return;
+        }
         let shelf = self.shelf();
         // The parent view is not flipped.
         let y = self.bounds().size.height - shelf.bottom();
         glass.setFrame(draw::ns(Rect { y, ..shelf }));
         glass.setCornerRadius(corner_radius(&self.ivars().config.borrow()));
         glass.setAlphaValue(opacity);
-        glass.setHidden(opacity == 0.0);
     }
 
     /// How far magnified icons and their badges rise above the glass.
@@ -1164,9 +1178,16 @@ impl BarView {
             return;
         }
         let instant = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        // In Low Power Mode it takes half as many frames for the same time.
+        let sparing = NSProcessInfo::processInfo().isLowPowerModeEnabled();
+        let (time, share) = if sparing {
+            (2 * FRAME_TIME, 1.0 - (1.0 - STEP) * (1.0 - STEP))
+        } else {
+            (FRAME_TIME, STEP)
+        };
         let mut moving = false;
         let mut step = |value: &mut f64, target: f64| {
-            *value += (target - *value) * 0.3;
+            *value += (target - *value) * share;
             if instant || (target - *value).abs() < 0.02 {
                 *value = target;
             } else {
@@ -1195,7 +1216,7 @@ impl BarView {
         if moving || jumping {
             v.animating.set(true);
             let display = v.display;
-            let next = DispatchTime::try_from(FRAME_TIME).unwrap_or(DispatchTime::NOW);
+            let next = DispatchTime::try_from(time).unwrap_or(DispatchTime::NOW);
             _ = DispatchQueue::main().after(next, move || {
                 if let Some(view) = app::controller().and_then(|a| a.view(display)) {
                     view.ivars().animating.set(false);

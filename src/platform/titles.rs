@@ -49,6 +49,7 @@ impl Titles {
 
 fn run(rx: &Receiver<HashSet<Pid>>, heard: &Heard, changed: fn(Pid)) {
     let mut observers: HashMap<Pid, TitleObserver> = HashMap::new();
+    super::hurry(false);
     let heard = || heard.lock().unwrap_or_else(PoisonError::into_inner);
     while let Ok(first) = rx.recv() {
         let wanted = rx.try_iter().last().unwrap_or(first);

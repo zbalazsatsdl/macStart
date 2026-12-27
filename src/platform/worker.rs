@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::ax::{self, Element};
 use super::events;
+use super::hurry;
 use super::tabs::Tabs;
 use super::window_server::{self, Spaces};
 use crate::geometry::Rect;
@@ -27,6 +28,11 @@ pub struct Observation {
     pub dock: Option<Pid>,
     /// Look at everything again, also at what seems unchanged.
     pub thorough: bool,
+    /// Nothing was announced since the last look, so the windows are most likely
+    /// where they were.
+    pub quiet: bool,
+    /// Nobody can see the bars, so badges and tabs can wait.
+    pub unseen: bool,
     /// Whether to count the tabs of windows.
     pub count_tabs: bool,
     /// Where windows must not extend. Empty to leave windows alone.
@@ -64,11 +70,11 @@ pub enum Request {
 /// What the worker found out.
 pub struct Report {
     pub snapshot: Snapshot,
-    /// Windows have just changed, so it is worth looking again soon.
-    pub settling: bool,
-    /// A process that is not among the known apps has its first window. It may
-    /// have become an app without anybody saying so.
-    pub strangers: bool,
+    /// Windows have just changed, so it is worth looking again after this long.
+    pub settling: Option<Duration>,
+    /// Processes that are not among the known apps and have their first window.
+    /// They may have become apps without anybody saying so.
+    pub strangers: Vec<Pid>,
 }
 
 /// Starts the worker. `publish` runs on the worker thread.
@@ -83,27 +89,38 @@ pub fn spawn(publish: impl Fn(Report) + Send + 'static) -> Sender<Request> {
 
 fn run(rx: &Receiver<Request>, publish: impl Fn(Report)) {
     let mut worker = Worker::new();
+    hurry(false);
     while let Ok(first) = rx.recv() {
         // If refreshes piled up while an app was slow, only the last matters.
         let mut latest = None;
         for request in std::iter::once(first).chain(rx.try_iter()) {
             match request {
                 Request::Refresh(mut observation) => {
-                    observation.thorough |= latest.is_some_and(|o: Observation| o.thorough);
+                    if let Some(earlier) = &latest {
+                        let earlier: &Observation = earlier;
+                        observation.thorough |= earlier.thorough;
+                        observation.quiet &= earlier.quiet;
+                    }
                     latest = Some(observation);
                 }
-                Request::Act { pid, window, action } => worker.act(pid, window, action),
-                Request::Arrange(moves) => moves.iter().for_each(|m| worker.arrange(m)),
+                Request::Act { pid, window, action } => {
+                    hurry(true);
+                    worker.act(pid, window, action);
+                }
+                Request::Arrange(moves) => {
+                    hurry(true);
+                    moves.iter().for_each(|m| worker.arrange(m));
+                }
                 Request::Retitle(pids) => pids.into_iter().for_each(|pid| worker.retitle(pid)),
             }
         }
         if let Some(observation) = latest {
-            let before = worker.strangers.clone();
             let snapshot = worker.snapshot(observation);
-            let settling = worker.changed.elapsed() <= SETTLE;
-            let strangers = !worker.strangers.is_subset(&before);
+            let settling = next_look(worker.changed.elapsed());
+            let strangers = std::mem::take(&mut worker.newcomers);
             publish(Report { snapshot, settling, strangers });
         }
+        hurry(false);
     }
 }
 
@@ -111,18 +128,34 @@ fn run(rx: &Receiver<Request>, publish: impl Fn(Report)) {
 /// when the pointer comes to the bar, and while they label buttons the apps tell
 /// about new ones, so this is just to be safe.
 const REQUERY: Duration = Duration::from_secs(60);
-const BADGES: Duration = Duration::from_secs(4);
+/// The Dock does not announce badges either.
+const BADGES: Duration = Duration::from_secs(8);
+/// How long to trust that every change of a window is announced. Getting the list
+/// of all windows is a lot of work for the window server.
+const LIST: Duration = Duration::from_secs(60);
 /// After a change, ask again for this long: minimizing takes a moment.
 const SETTLE: Duration = Duration::from_millis(1500);
-/// An app that does not answer is asked again after this long, and then less often.
+/// When to look again within that time: soon, and when most things are over.
+const LOOKS: [Duration; 2] = [Duration::from_millis(450), Duration::from_millis(1350)];
+/// An app that does not answer is asked again after this long, and then less and
+/// less often.
 const RETRY: Duration = Duration::from_secs(1);
 const BACK_OFF: Duration = Duration::from_secs(5);
+/// The longest wait is this many times doubled.
+const DOUBLED: u32 = 3;
+
+/// How long to wait for the next look, if windows changed that long ago.
+fn next_look(elapsed: Duration) -> Option<Duration> {
+    LOOKS.iter().find(|at| elapsed < **at).map(|at| *at - elapsed)
+}
 
 struct AppState {
     signature: u64,
     changed: Instant,
     queried: Option<Instant>,
     retry_after: Option<Instant>,
+    /// How often in a row it did not answer after it was given more time.
+    refusals: u32,
     /// The app said that something has changed.
     stale: bool,
     /// The last answer, or `None` if there never was one.
@@ -141,8 +174,22 @@ impl AppState {
     /// The app did not answer. The previous answer stays, as a busy app has not lost
     /// its windows, but it no longer counts as fresh.
     fn unanswered(&mut self, now: Instant) {
-        let wait = if self.queried.take().is_some() { RETRY } else { BACK_OFF };
+        let wait = if self.queried.take().is_some() {
+            self.refusals = 0;
+            RETRY
+        } else {
+            self.refusals += 1;
+            BACK_OFF * (1 << (self.refusals - 1).min(DOUBLED))
+        };
         self.retry_after = Some(now + wait);
+    }
+
+    /// Something about its windows is different, so it may answer again.
+    fn stirred(&mut self, signature: u64, now: Instant) {
+        self.signature = signature;
+        self.changed = now;
+        self.refusals = 0;
+        self.retry_after = self.retry_after.map(|t| t.min(now + BACK_OFF));
     }
 
     /// Takes note of what was just done to a window. Many apps do not answer while
@@ -191,6 +238,11 @@ pub struct Worker {
     followed: Vec<WindowId>,
     /// Processes with windows that are not apps.
     strangers: HashSet<Pid>,
+    /// Those that were not among them before.
+    newcomers: Vec<Pid>,
+    /// The windows of the apps in `listed`, front to back, and when that was.
+    raw: Vec<RawWindow>,
+    listed: Option<(Instant, HashSet<Pid>)>,
 }
 
 impl Worker {
@@ -211,6 +263,9 @@ impl Worker {
             changed: Instant::now(),
             followed: vec![],
             strangers: HashSet::new(),
+            newcomers: vec![],
+            raw: vec![],
+            listed: None,
         }
     }
 
@@ -224,17 +279,29 @@ impl Worker {
         }
     }
 
+    /// Gets the windows of these apps, unless they are known well enough.
+    fn list(&mut self, pids: HashSet<Pid>, quiet: bool) {
+        let known = |(at, of): &(Instant, HashSet<Pid>)| at.elapsed() < LIST && *of == pids;
+        if quiet && self.listed.as_ref().is_some_and(known) {
+            return;
+        }
+        let (raw, strangers) = window_server::windows(&pids, &self.spaces);
+        self.newcomers.extend(strangers.difference(&self.strangers));
+        self.strangers = strangers;
+        self.follow(&raw);
+        self.forget_all_but(&pids, &raw);
+        self.raw = raw;
+        self.listed = Some((Instant::now(), pids));
+    }
+
     pub fn snapshot(&mut self, seen: Observation) -> Snapshot {
         let trusted = ax::is_trusted();
-        let pids: HashSet<Pid> = seen.apps.iter().map(|a| a.pid).collect();
-        let (raw, strangers) = window_server::windows(&pids, &self.spaces);
-        self.strangers = strangers;
+        self.list(seen.apps.iter().map(|a| a.pid).collect(), seen.quiet);
+        let raw = std::mem::take(&mut self.raw);
         let signatures = window_server::signatures(&raw);
         if signatures != self.signatures {
             self.changed = Instant::now();
         }
-        self.follow(&raw);
-        self.forget_all_but(&pids, &raw);
         if !(trusted && seen.count_tabs) {
             self.tabs.clear();
         }
@@ -259,12 +326,15 @@ impl Worker {
                 windows.push(w);
             }
             if trusted && seen.count_tabs {
-                self.count_tabs(app, &mut windows[first..], seen.thorough);
+                let in_front = seen.frontmost == Some(app.pid);
+                self.count_tabs(app, &mut windows[first..], &seen, in_front);
             }
         }
 
         if trusted {
-            self.read_badges(seen.dock);
+            if !seen.unseen {
+                self.read_badges(seen.dock);
+            }
             if !window_server::mouse_is_down() {
                 for w in windows.iter().filter(|w| w.on_screen) {
                     self.keep_clear(w.id, &w.bounds, &seen.reserved);
@@ -282,6 +352,8 @@ impl Worker {
             .map(|w| w.id);
         let front_to_back =
             raw.iter().map(|w| w.id).filter(|id| windows.iter().any(|x| x.id == *id)).collect();
+        let surfaces = raw.iter().filter(|w| w.exists()).map(|w| w.id).collect();
+        self.raw = raw;
         Snapshot {
             apps: seen.apps,
             windows,
@@ -291,7 +363,7 @@ impl Worker {
             badges: self.badges.clone(),
             ax_trusted: trusted,
             jarred: HashSet::new(),
-            surfaces: raw.iter().filter(|w| w.exists()).map(|w| w.id).collect(),
+            surfaces,
         }
     }
 
@@ -313,12 +385,12 @@ impl Worker {
             changed: now,
             queried: None,
             retry_after: None,
+            refusals: 0,
             stale: false,
             windows: None,
         });
         if state.signature != signature {
-            state.signature = signature;
-            state.changed = now;
+            state.stirred(signature, now);
         }
         if !state.is_due(now, thorough) {
             return;
@@ -337,17 +409,25 @@ impl Worker {
     }
 
     /// Fills in how many tabs these windows of one app have.
-    fn count_tabs(&mut self, app: &App, windows: &mut [Window], thorough: bool) {
+    fn count_tabs(
+        &mut self,
+        app: &App,
+        windows: &mut [Window],
+        seen: &Observation,
+        in_front: bool,
+    ) {
+        let thorough = seen.thorough;
         let state = self.apps.get(&app.pid);
         let news = match state {
             _ if thorough => Instant::now(),
             Some(state) => state.changed + SETTLE,
             None => return,
         };
-        let mut answers = state.is_some_and(|s| s.retry_after.is_none());
+        let mut answers = !seen.unseen && state.is_some_and(|s| s.retry_after.is_none());
         for w in windows {
             if answers && let Some(element) = self.elements.get(&w.id) {
-                answers = self.tabs.read(w.id, element, &app.key, news).is_ok();
+                let read = self.tabs.read(w.id, element, &app.key, news, in_front, thorough);
+                answers = read.is_ok();
             }
             w.tabs = self.tabs.of(w.id);
         }
@@ -446,6 +526,7 @@ mod tests {
             changed: at(0),
             queried: Some(at(0)),
             retry_after: None,
+            refusals: 0,
             stale: false,
             windows: Some(vec![window.clone(), AxWindow { id: 2, ..window }]),
         };
@@ -462,6 +543,24 @@ mod tests {
         state.unanswered(at(5000));
         assert!(!state.is_due(at(7000), true), "it gets more time now");
         assert!(state.is_due(at(10_000), false));
+        state.unanswered(at(10_000));
+        assert!(!state.is_due(at(19_900), false), "and more each time");
+        state.stirred(1, at(11_000));
+        assert!(!state.is_due(at(15_900), false));
+        assert!(state.is_due(at(16_000), false), "something happened there");
+        for _ in 0..40 {
+            state.unanswered(at(20_000));
+        }
+        assert!(state.is_due(at(60_000), false), "but it is never given up");
+    }
+
+    #[test]
+    fn a_change_is_followed_by_two_more_looks() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_look(ms(20)), Some(ms(430)));
+        assert_eq!(next_look(ms(470)), Some(ms(880)));
+        assert_eq!(next_look(ms(1370)), None);
+        assert!(LOOKS[1] < SETTLE, "apps are asked again only until then");
     }
 
     #[test]

@@ -21,12 +21,14 @@ use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSApplicationDidChangeScreenParametersNotification, NSImage,
-    NSRunningApplication, NSScreen, NSView, NSWorkspace,
-    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
-    NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
-    NSWorkspaceOpenConfiguration, NSWorkspaceScreensDidSleepNotification,
-    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillLaunchApplicationNotification,
+    NSRunningApplication, NSScreen, NSView, NSWindowDidChangeOcclusionStateNotification,
+    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceDidUnhideApplicationNotification, NSWorkspaceOpenConfiguration,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillLaunchApplicationNotification,
 };
 use objc2_foundation::{
     NSError, NSFileManager, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber,
@@ -67,18 +69,27 @@ use crate::ui::settings::{SettingsWindow, Status};
 use crate::watch::{Done, Watched};
 
 /// How often to look at everything if the window server does not say when windows
-/// change, and how often to take pictures of windows.
+/// change, and how often to take pictures of windows that are new to a watch.
 const TICK: f64 = 0.5;
-/// How often to look at everything just to be safe.
-const SLOW_TICK: f64 = 5.0;
+/// How often to look at what nobody announces, such as badges and heat.
+const SLOW_TICK: f64 = 10.0;
+/// The same while nobody is there, or no bar can be seen.
+const RARE_TICK: f64 = 60.0;
+/// How often to take pictures of windows.
+const PULSE: f64 = 1.0;
 /// How soon to look after an announcement. Several often come together.
 const SOON: Duration = Duration::from_millis(80);
-/// The least time between two looks.
-const BREATHER: Duration = Duration::from_millis(250);
-/// While windows move or settle, look about twice a second.
+/// The least time between two looks. The first one after a while does not wait.
+const BREATHER: Duration = Duration::from_millis(500);
+/// The same while no bar can be seen, as in front of a full-screen window.
+const UNSEEN_BREATHER: Duration = Duration::from_secs(2);
+/// While windows move, look about twice a second.
 const SETTLING: Duration = Duration::from_millis(450);
-/// How long to believe that the same apps are running. Changes are announced.
-const APPS: Duration = Duration::from_secs(15);
+/// How long to believe that the same apps are running. Changes are announced, and
+/// each process has to be asked about separately.
+const APPS: Duration = Duration::from_secs(60);
+/// The same while an app is starting.
+const APPS_STARTING: Duration = Duration::from_secs(1);
 /// An app that just started can still change its name or its kind.
 const STARTING: Duration = Duration::from_secs(3);
 /// Titles are not read again sooner than this.
@@ -141,10 +152,16 @@ pub struct Controller {
     renamed: RefCell<HashSet<Pid>>,
     /// When titles were last read for that.
     retitled: Cell<Instant>,
-    /// The monitors are off.
+    /// The monitors are off, or somebody else is using the Mac.
     asleep: Cell<bool>,
-    /// Runs while something needs pictures of windows.
-    pulse: RefCell<Option<Retained<NSTimer>>>,
+    /// No bar could be seen the last time that macOS said something about that.
+    unseen: Cell<bool>,
+    /// The window server says when windows change.
+    announced: Cell<bool>,
+    /// Calls `tick`, and how often.
+    clock: RefCell<Option<(f64, Retained<NSTimer>)>>,
+    /// Runs while something needs pictures of windows, and how often.
+    pulse: RefCell<Option<(f64, Retained<NSTimer>)>>,
     beat: Cell<u64>,
     dusted: Cell<Instant>,
     ids: Cell<u64>,
@@ -295,16 +312,20 @@ fn frontmost() -> Option<Pid> {
 /// The apps that would be in the Dock, in launch order, and who is in front.
 pub fn observe() -> Observation {
     let workspace = NSWorkspace::sharedWorkspace();
-    let mut seen = Observation { frontmost: frontmost(), ..Default::default() };
+    let dock =
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(ns_string!("com.apple.dock"));
+    let mut seen = Observation {
+        frontmost: frontmost(),
+        dock: dock.firstObject().map(|dock| dock.processIdentifier()),
+        ..Default::default()
+    };
     for app in workspace.runningApplications().iter() {
-        let pid = app.processIdentifier();
-        let id = app.bundleIdentifier().map(|s| s.to_string());
-        if id.as_deref() == Some("com.apple.dock") {
-            seen.dock = Some(pid);
-        }
-        if app.activationPolicy() != NSApplicationActivationPolicy::Regular || app.isTerminated() {
+        // Each question goes to another process, and most of these are no apps.
+        if !is_app(&app) {
             continue;
         }
+        let pid = app.processIdentifier();
+        let id = app.bundleIdentifier().map(|s| s.to_string());
         let path = app
             .bundleURL()
             .or_else(|| app.executableURL())
@@ -320,6 +341,11 @@ pub fn observe() -> Observation {
         });
     }
     seen
+}
+
+/// Whether it would be in the Dock.
+fn is_app(app: &NSRunningApplication) -> bool {
+    app.activationPolicy() == NSApplicationActivationPolicy::Regular && !app.isTerminated()
 }
 
 /// Finds names and paths for pins. Apps that are not installed are left out.
@@ -396,6 +422,21 @@ pub fn repeat(seconds: f64, f: fn(&Controller)) -> Retained<NSTimer> {
     }
 }
 
+/// Keeps a timer that calls `f` every `pace` seconds, or none.
+fn keep_time(
+    timer: &RefCell<Option<(f64, Retained<NSTimer>)>>,
+    pace: Option<f64>,
+    f: fn(&Controller),
+) {
+    let mut timer = timer.borrow_mut();
+    if timer.as_ref().map(|(pace, _)| *pace) != pace {
+        if let Some((_, old)) = timer.take() {
+            old.invalidate();
+        }
+        *timer = pace.map(|pace| (pace, repeat(pace, f)));
+    }
+}
+
 /// Runs `f` on the main queue after a delay.
 pub fn later(delay: Duration, f: impl FnOnce(&'static Controller) + Send + 'static) {
     let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::NOW);
@@ -448,6 +489,9 @@ impl Controller {
             renamed: RefCell::default(),
             retitled: Cell::new(Instant::now()),
             asleep: Cell::new(false),
+            unseen: Cell::new(false),
+            announced: Cell::new(false),
+            clock: RefCell::new(None),
             pulse: RefCell::new(None),
             beat: Cell::new(0),
             dusted: Cell::new(Instant::now()),
@@ -486,7 +530,7 @@ impl Controller {
         app.tick();
     }
 
-    /// Subscribes to everything macOS does announce, plus a timer for the rest.
+    /// Subscribes to everything macOS does announce. The clock is for the rest.
     fn watch(&'static self) {
         let on = |center: &NSNotificationCenter, name: &NSNotificationName, f: fn(&Controller)| {
             let block = RcBlock::new(move |_: NonNull<NSNotification>| {
@@ -509,20 +553,35 @@ impl Controller {
                 NSWorkspaceWillLaunchApplicationNotification,
                 NSWorkspaceDidLaunchApplicationNotification,
                 NSWorkspaceDidTerminateApplicationNotification,
-                NSWorkspaceDidHideApplicationNotification,
-                NSWorkspaceDidUnhideApplicationNotification,
             ] {
                 on(&workspace, name, Controller::apps_changed);
             }
+            for name in [
+                NSWorkspaceDidHideApplicationNotification,
+                NSWorkspaceDidUnhideApplicationNotification,
+            ] {
+                on(&workspace, name, |app| {
+                    app.running.take();
+                    app.refresh();
+                });
+            }
             on(&workspace, NSWorkspaceDidActivateApplicationNotification, Controller::refresh);
             on(&workspace, NSWorkspaceActiveSpaceDidChangeNotification, Controller::refresh);
-            on(&workspace, NSWorkspaceScreensDidSleepNotification, |app| app.asleep.set(true));
-            on(&workspace, NSWorkspaceScreensDidWakeNotification, |app| {
-                app.asleep.set(false);
-                app.tick();
-            });
+            for name in [
+                NSWorkspaceScreensDidSleepNotification,
+                NSWorkspaceSessionDidResignActiveNotification,
+            ] {
+                on(&workspace, name, |app| app.set_asleep(true));
+            }
+            for name in [
+                NSWorkspaceScreensDidWakeNotification,
+                NSWorkspaceSessionDidBecomeActiveNotification,
+            ] {
+                on(&workspace, name, |app| app.set_asleep(false));
+            }
             let center = NSNotificationCenter::defaultCenter();
             on(&center, NSApplicationDidChangeScreenParametersNotification, Controller::tick);
+            on(&center, NSWindowDidChangeOcclusionStateNotification, Controller::check_view);
         }
 
         let announced = events::subscribe(|event| {
@@ -533,8 +592,45 @@ impl Controller {
                 });
             }
         });
-        // The run loop keeps the timer.
-        repeat(if announced { SLOW_TICK } else { TICK }, Controller::tick);
+        self.announced.set(announced);
+        self.set_pace();
+    }
+
+    fn set_asleep(&self, asleep: bool) {
+        self.asleep.set(asleep);
+        if asleep {
+            self.set_pace();
+        } else {
+            self.tick();
+        }
+        self.keep_pulse();
+    }
+
+    /// Notices when the last bar disappears, or the first one comes back.
+    fn check_view(&self) {
+        let unseen = !self.bars.borrow().iter().any(|bar| bar.is_seen());
+        if self.unseen.replace(unseen) == unseen {
+            return;
+        }
+        if unseen {
+            self.set_pace();
+        } else {
+            self.tick();
+        }
+    }
+
+    /// Runs the clock only as fast as it is of use to somebody.
+    fn set_pace(&self) {
+        let pace = if self.is_paused() {
+            None
+        } else if !self.announced.get() {
+            Some(TICK)
+        } else if self.unseen.get() || window_server::idle_seconds() >= AWAY {
+            Some(RARE_TICK)
+        } else {
+            Some(SLOW_TICK)
+        };
+        keep_time(&self.clock, pace, Controller::tick);
     }
 
     /// Nobody can see the bars, and nobody waits to be told that a window is done.
@@ -547,18 +643,22 @@ impl Controller {
         // VoiceOver can be turned on at any time, also while nothing else happens.
         self.sync_number_keys();
         if self.is_paused() {
+            self.set_pace();
             return;
         }
         self.place_bars();
         self.listen_for_titles();
         self.reread_unheard_titles();
-        self.refresh();
+        // If a look is planned, something was announced.
+        self.look(false, self.announced.get() && self.due.get().is_none());
         self.remember_windows();
         self.follow_pairs();
         self.settle_dust();
-        self.check_trash();
-        if self.take_temperature() {
-            self.update_items();
+        if !self.unseen.get() {
+            self.check_trash();
+            if self.take_temperature() {
+                self.update_items();
+            }
         }
         icons::clear_old();
         let gone = [
@@ -579,24 +679,21 @@ impl Controller {
         let needed = !self.watches.borrow().is_empty()
             || !self.slices.borrow().is_empty()
             || !self.done.borrow().is_empty();
-        let mut pulse = self.pulse.borrow_mut();
-        if !needed {
-            if let Some(timer) = pulse.take() {
-                timer.invalidate();
-            }
-        } else if pulse.is_none() {
-            *pulse = Some(repeat(TICK, Controller::beat));
-        }
+        let pace = if self.is_learning() { TICK } else { PULSE };
+        keep_time(&self.pulse, (needed && !self.is_paused()).then_some(pace), Controller::beat);
     }
 
     fn beat(&self) {
-        if self.is_paused() {
-            return;
+        if !self.is_paused() {
+            // Only the even ones count, except for windows that are new to a watch.
+            let step = if self.is_learning() { 1 } else { 2 - self.beat.get() % 2 };
+            let beat = self.beat.get() + step;
+            self.beat.set(beat);
+            self.tend_watches(beat);
+            if !self.unseen.get() {
+                self.tend_slices(beat);
+            }
         }
-        let beat = self.beat.get() + 1;
-        self.beat.set(beat);
-        self.tend_watches(beat);
-        self.tend_slices(beat);
         self.keep_pulse();
     }
 
@@ -604,7 +701,7 @@ impl Controller {
         let now = Instant::now();
         let elapsed = now - self.dusted.replace(now);
         // The clock may jump when the Mac wakes up.
-        let elapsed = elapsed.as_secs_f64().min(2.0 * SLOW_TICK);
+        let elapsed = elapsed.as_secs_f64().min(2.0 * RARE_TICK);
         let there = window_server::idle_seconds() < AWAY;
         let snapshot = self.snapshot.borrow().clone();
         let hours = self.config.borrow().dust_hours;
@@ -628,7 +725,8 @@ impl Controller {
     /// Plans a look at the windows, unless one is due before that anyway.
     fn refresh_within(&self, delay: Duration) {
         let now = Instant::now();
-        let due = (now + delay).max(self.refreshed.get() + BREATHER);
+        let breather = if self.unseen.get() { UNSEEN_BREATHER } else { BREATHER };
+        let due = (now + delay).max(self.refreshed.get() + breather);
         if self.is_paused() || self.due.get().is_some_and(|d| d <= due) {
             return;
         }
@@ -653,7 +751,7 @@ impl Controller {
         let now = Instant::now();
         if self.thorough.get().is_none_or(|t| now - t > TITLES) {
             self.thorough.set(Some(now));
-            self.look(true);
+            self.look(true, false);
         }
     }
 
@@ -719,20 +817,23 @@ impl Controller {
         });
         let (_, seen) = running.insert(believed.unwrap_or_else(|| {
             let starting = now < self.starting.get();
-            (if starting { now } else { now + APPS }, observe())
+            (now + if starting { APPS_STARTING } else { APPS }, observe())
         }));
         Observation { frontmost: front, ..seen.clone() }
     }
 
     /// Asks the worker for a new snapshot.
     fn refresh(&self) {
-        self.look(false);
+        self.look(false, false);
     }
 
-    fn look(&self, thorough: bool) {
+    /// `quiet` means that nothing was announced since the last look.
+    fn look(&self, thorough: bool, quiet: bool) {
         self.due.set(None);
         self.refreshed.set(Instant::now());
-        let mut seen = Observation { thorough, ..self.observation() };
+        self.set_pace();
+        let unseen = self.unseen.get();
+        let mut seen = Observation { thorough, quiet, unseen, ..self.observation() };
         let config = self.config.borrow();
         seen.count_tabs = config.counts;
         if config.keep_windows_clear {
@@ -828,11 +929,13 @@ impl Controller {
 
     fn apply(&self, report: Report) {
         let Report { snapshot, settling, strangers } = report;
-        if strangers {
-            self.running.take();
-            self.refresh_within(SOON);
-        } else if settling {
-            self.refresh_within(SETTLING);
+        if !strangers.is_empty() {
+            self.meet(&strangers);
+            // Some show a window first and become an app right after that.
+            later(rewind::SETTLE, move |app| app.meet(&strangers));
+        }
+        if let Some(delay) = settling {
+            self.refresh_within(delay);
         }
         if **self.snapshot.borrow() == snapshot {
             return;
@@ -855,6 +958,16 @@ impl Controller {
         // Once now, and once when it has lasted long enough to count.
         self.remember_windows();
         later(rewind::SETTLE + SOON, Controller::remember_windows);
+    }
+
+    /// Looks at the apps again if one of these processes is one, but not known yet.
+    fn meet(&self, strangers: &[Pid]) {
+        let snapshot = self.snapshot.borrow().clone();
+        let known = |pid| snapshot.apps.iter().any(|a| a.pid == pid);
+        if strangers.iter().any(|p| !known(*p) && running(*p).is_some_and(|app| is_app(&app))) {
+            self.running.take();
+            self.refresh_within(SOON);
+        }
     }
 
     pub fn update_items(&self) {

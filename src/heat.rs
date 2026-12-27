@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use crate::app::Controller;
 use crate::layout::Item;
 use crate::model::Pid;
-use crate::platform::cpu::{self, Usage};
+use crate::platform::cpu::{Meter, Usage};
 
 /// An app glows from this many busy cores, and glows the most at the second.
 const RANGE: (f64, f64) = (0.4, 2.5);
 
 #[derive(Default)]
 pub struct Heat {
+    meter: Meter,
     last: Option<(Instant, HashMap<Pid, Duration>)>,
     /// How many cores each app keeps busy, by its process.
     cores: HashMap<Pid, f64>,
@@ -40,8 +41,10 @@ impl Heat {
             }
         }
         // Things take a moment to warm up and to cool down.
+        const HALF: f64 = 5.0;
+        let old = 0.5_f64.powf(seconds / HALF);
         for (pid, cores) in &mut busy {
-            *cores = (*cores + self.cores.get(pid).unwrap_or(&0.0)) / 2.0;
+            *cores = *cores * (1.0 - old) + self.cores.get(pid).unwrap_or(&0.0) * old;
         }
         self.cores = busy;
     }
@@ -80,7 +83,8 @@ impl Controller {
         let mut heat = self.heat.borrow_mut();
         let before = on(&heat);
         if self.config.borrow().heat {
-            heat.pass(Instant::now(), &cpu::usage(), &apps);
+            let usage = heat.meter.read();
+            heat.pass(Instant::now(), &usage, &apps);
         } else {
             *heat = Heat::default();
         }

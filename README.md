@@ -82,7 +82,7 @@ Set **Combine windows** to **Never** to give every window a button of its own wi
 
 A gray number at the lower left of an icon says how many tabs and windows the app has on this monitor, from two up. A window with tabs counts once for each tab, any other window once. With labels, each window has its own number. The red badges at the upper right are those of the Dock, such as unread messages.
 
-- Tabs are counted in Chrome, and in other apps that tell Accessibility about them in the same way, as Safari, Finder and Terminal should. They are counted again every few seconds.
+- Tabs are counted in Chrome, and in other apps that tell Accessibility about them in the same way, as Safari, Finder and Terminal should. Those of the app in front are counted again about every 10 seconds, others once a minute, and all of them when the pointer comes to the bar.
 - Nextpad++ does not mark its tabs as such, so it is on a list in `platform/tabs.rs`.
 - Many Electron apps, such as Tabby, and some others, such as Double Commander, do not tell. Only their windows count.
 
@@ -204,7 +204,9 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `ui/` | The bar, flyout, menus and settings window, made with AppKit. |
 | `app.rs` | The controller that ties them together. |
 
-The window server tells MacStart when windows change, so it does nothing while nothing happens. It also looks at everything every 5 seconds, just to be safe. If those announcements are not available, it looks twice a second instead. The window server does not announce new titles. They are read again when the pointer comes to a bar, and while windows can have labels every app is asked to announce its own through Accessibility; those that cannot are asked every 5 seconds. The bar is made of layers that the window server puts together, and icons are drawn once per size. The settings window, the flyout and the other panels only take memory while they are in use.
+The window server tells MacStart when windows change, so it hardly does anything while nothing happens. Badges, tabs, busy apps and the Trash are not announced. It looks at those every 10 seconds, and at the list of all windows once a minute, just to be safe. If the announcements are not available, it looks at everything twice a second instead. The window server does not announce new titles. They are read again when the pointer comes to a bar, and while windows can have labels every app is asked to announce its own through Accessibility; those that cannot are asked every 10 seconds. The bar is made of layers that the window server puts together, and icons are drawn once per size. The settings window, the flyout and the other panels only take memory while they are in use.
+
+To save energy, MacStart looks only once a minute while nobody is at the Mac or a full-screen window hides every bar, and not at all while the monitors sleep, unless it is watching a window. What nobody waits for runs on the efficiency cores. In Low Power Mode, magnification moves in half as many steps. A solid background, with a transparency of 0%, also spares the window server from computing the glass.
 
 A few functions are private to Apple: `_AXUIElementGetWindow`, `CGSCopySpacesForWindows`, `CGSCopyManagedDisplaySpaces` (with `CGSMainConnectionID`), `SLSRegisterConnectionNotifyProc` and `SLSRequestNotificationsForWindows` (with `SLSMainConnectionID`), `responsibility_get_pid_responsible_for_pid`, and `CoreDockSendNotification`. They are looked up at run time, and MacStart does without them if they disappear. They rule out the App Store.
 

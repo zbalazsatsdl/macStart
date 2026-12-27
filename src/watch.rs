@@ -132,6 +132,11 @@ impl Controller {
         watches.iter().any(|w| w.window.id == window && w.slice.map(|s| s.0) == slice)
     }
 
+    /// Whether some window is so new to its watch that it needs more pictures.
+    pub fn is_learning(&self) -> bool {
+        self.watches.borrow().iter().any(|w| w.watch.is_learning())
+    }
+
     /// Whether MacStart is still looking at something of this app.
     pub fn is_watching_app(&self, key: &str) -> bool {
         self.watches.borrow().iter().any(|w| w.key == key)

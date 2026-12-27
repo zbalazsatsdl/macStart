@@ -1,5 +1,6 @@
 //! How much processor time every process has used so far.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -20,12 +21,46 @@ pub struct Usage {
 
 type ResponsibleFn = unsafe extern "C" fn(Pid) -> Pid;
 
-/// All processes of this user. Others do not tell.
-pub fn usage() -> Vec<Usage> {
-    // SAFETY: private but long-standing. Takes a process and returns another.
-    static RESPONSIBLE: LazyLock<Option<ResponsibleFn>> = LazyLock::new(|| unsafe {
-        private_symbol(None, c"responsibility_get_pid_responsible_for_pid")
-    });
+/// Reads the times of all processes of this user again and again. There are
+/// hundreds, so it remembers what does not change.
+#[derive(Default)]
+pub struct Meter {
+    /// The parent of each process and who is responsible for it, or `None` if it
+    /// belongs to another user. Those do not tell.
+    known: HashMap<Pid, Option<(Pid, Option<Pid>)>>,
+    reads: u32,
+}
+
+impl Meter {
+    pub fn read(&mut self) -> Vec<Usage> {
+        /// Numbers of processes are used again at some point.
+        const FORGET: u32 = 30;
+        if self.reads.is_multiple_of(FORGET) {
+            self.known.clear();
+        }
+        self.reads += 1;
+        let pids = processes();
+        let before = std::mem::take(&mut self.known);
+        let mut usage = vec![];
+        for pid in pids {
+            let relatives = match before.get(&pid) {
+                Some(known) => *known,
+                None => relatives(pid),
+            };
+            self.known.insert(pid, relatives);
+            if let Some((parent, responsible)) = relatives
+                && let Some(info) = ask::<libc::proc_taskinfo>(pid, libc::PROC_PIDTASKINFO)
+            {
+                let time = ticks(info.pti_total_user + info.pti_total_system);
+                usage.push(Usage { pid, parent, responsible, time });
+            }
+        }
+        usage
+    }
+}
+
+/// The numbers of all processes.
+fn processes() -> Vec<Pid> {
     // SAFETY: with no buffer it returns how many there are.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     // Some more may start in the meantime.
@@ -34,25 +69,32 @@ pub fn usage() -> Vec<Usage> {
     // SAFETY: the buffer has that size.
     let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), size) };
     pids.truncate(count.max(0) as usize);
-    pids.into_iter()
-        .filter(|pid| *pid > 0)
-        .filter_map(|pid| {
-            // SAFETY: plain numbers, for which zero is fine.
-            let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
-            let size = size_of_val(&info) as i32;
-            let buffer = std::ptr::from_mut(&mut info).cast::<c_void>();
-            // SAFETY: the buffer has the type and size that go with the request.
-            let got =
-                unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKALLINFO, 0, buffer, size) };
-            (got == size).then(|| Usage {
-                pid,
-                parent: info.pbsd.pbi_ppid as Pid,
-                // SAFETY: as above.
-                responsible: RESPONSIBLE.map(|f| unsafe { f(pid) }).filter(|p| *p > 0),
-                time: ticks(info.ptinfo.pti_total_user + info.ptinfo.pti_total_system),
-            })
-        })
-        .collect()
+    pids.retain(|pid| *pid > 0);
+    pids
+}
+
+/// Asks the kernel about a process of this user. `T` has to be the plain struct
+/// of numbers that goes with the request.
+fn ask<T>(pid: Pid, request: i32) -> Option<T> {
+    // SAFETY: plain numbers, for which zero is fine.
+    let mut info: T = unsafe { std::mem::zeroed() };
+    let size = size_of_val(&info) as i32;
+    let buffer = std::ptr::from_mut(&mut info).cast::<c_void>();
+    // SAFETY: the buffer has the type and size that go with the request.
+    let got = unsafe { libc::proc_pidinfo(pid, request, 0, buffer, size) };
+    (got == size).then_some(info)
+}
+
+/// The parent of a process, and who is responsible for it.
+fn relatives(pid: Pid) -> Option<(Pid, Option<Pid>)> {
+    // SAFETY: private but long-standing. Takes a process and returns another.
+    static RESPONSIBLE: LazyLock<Option<ResponsibleFn>> = LazyLock::new(|| unsafe {
+        private_symbol(None, c"responsibility_get_pid_responsible_for_pid")
+    });
+    let info = ask::<libc::proc_taskallinfo>(pid, libc::PROC_PIDTASKALLINFO)?;
+    // SAFETY: as above.
+    let responsible = RESPONSIBLE.map(|f| unsafe { f(pid) }).filter(|p| *p > 0);
+    Some((info.pbsd.pbi_ppid as Pid, responsible))
 }
 
 /// Converts from the unit of the processor's clock.
@@ -82,7 +124,8 @@ mod tests {
     #[test]
     fn work_shows_up_in_seconds() {
         let me = std::process::id() as Pid;
-        let time = || usage().iter().find(|u| u.pid == me).expect("it is running").time;
+        let mut meter = Meter::default();
+        let mut time = || meter.read().iter().find(|u| u.pid == me).expect("it is running").time;
         let (before, start) = (time(), Instant::now());
         while start.elapsed() < Duration::from_millis(300) {
             std::hint::black_box(0);

@@ -5,8 +5,8 @@ use std::ptr::{NonNull, null, null_mut};
 use std::sync::{LazyLock, OnceLock};
 
 use objc2_application_services::{
-    AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXObserver, AXUIElement, AXValue,
-    AXValueType,
+    AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions,
+    AXObserver, AXUIElement, AXValue, AXValueType,
 };
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFRetained, CFRunLoop, CFString, CFType, CFURL, CGPoint,
@@ -38,6 +38,31 @@ const TAB_BAR_DEPTH: usize = 9;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unresponsive;
 
+/// A bar of tabs as it was when somebody counted.
+pub struct TabBar {
+    /// The bar and the groups in it, each with how many children it had.
+    groups: Vec<(Element, usize)>,
+    pub count: usize,
+}
+
+impl TabBar {
+    /// Whether nothing was added or removed since. Takes one question for each
+    /// group, while counting takes one for each tab.
+    pub fn is_same(&self) -> Result<bool, Unresponsive> {
+        for (group, children) in &self.groups {
+            if group.child_count()? != Some(*children) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Counts again. 0 if the bar is gone.
+    pub fn recount(&self, unmarked: bool) -> Result<Self, Unresponsive> {
+        self.groups[0].0.tabs(unmarked)
+    }
+}
+
 /// A window or application element. Not `Send`: used on the worker thread only.
 #[derive(Clone)]
 pub struct Element(CFRetained<AXUIElement>);
@@ -63,6 +88,52 @@ impl Element {
             AXError::Success => {
                 Ok(NonNull::new(value.cast_mut()).map(|v| unsafe { CFRetained::from_raw(v) }))
             }
+            AXError::CannotComplete => Err(Unresponsive),
+            _ => Ok(None),
+        }
+    }
+
+    /// Several attributes with a single question, as each one wakes the other app.
+    fn attributes<const N: usize>(
+        &self,
+        names: [&'static str; N],
+    ) -> Result<[Option<CFRetained<CFType>>; N], Unresponsive> {
+        let list = CFArray::from_retained_objects(&names.map(CFString::from_static_str));
+        let mut values: *const CFArray = null();
+        // SAFETY: an array of strings, and a valid out-pointer that receives a +1
+        // reference.
+        let error = unsafe {
+            self.0.copy_multiple_attribute_values(
+                list.as_opaque(),
+                AXCopyMultipleAttributeOptions::empty(),
+                NonNull::from(&mut values),
+            )
+        };
+        let mut found = [const { None }; N];
+        match (error, NonNull::new(values.cast_mut())) {
+            (AXError::Success, Some(values)) => {
+                // SAFETY: as above. It has an object for each name. For what the app
+                // does not have that is an error, which has a type of its own.
+                let values: CFRetained<CFArray<CFType>> =
+                    unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(values)) };
+                found.iter_mut().zip(values.iter()).for_each(|(f, value)| *f = Some(value));
+            }
+            (AXError::CannotComplete, _) => return Err(Unresponsive),
+            _ => {
+                for (f, name) in found.iter_mut().zip(names) {
+                    *f = self.attribute(name)?;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn child_count(&self) -> Result<Option<usize>, Unresponsive> {
+        let mut count = 0;
+        let name = CFString::from_static_str("AXChildren");
+        // SAFETY: a valid out-pointer.
+        match unsafe { self.0.attribute_value_count(&name, NonNull::from(&mut count)) } {
+            AXError::Success => Ok(usize::try_from(count).ok()),
             AXError::CannotComplete => Err(Unresponsive),
             _ => Ok(None),
         }
@@ -120,11 +191,14 @@ impl Element {
         let mut out = vec![];
         for window in self.elements("AXWindows")? {
             let Some(id) = window.window_id() else { continue };
-            let subrole = window.string("AXSubrole")?;
+            let [subrole, title, minimized] =
+                window.attributes(["AXSubrole", "AXTitle", "AXMinimized"])?;
+            let subrole = text(subrole);
+            let minimized = minimized.and_then(|v| v.downcast::<CFBoolean>().ok());
             let info = AxWindow {
                 id,
-                title: window.string("AXTitle")?.unwrap_or_default(),
-                minimized: window.flag("AXMinimized")?,
+                title: text(title).unwrap_or_default(),
+                minimized: minimized.is_some_and(|b| b.as_bool()),
                 standard: matches!(
                     subrole.as_deref(),
                     // Some cross-platform toolkits report no useful subrole.
@@ -139,7 +213,7 @@ impl Element {
     /// Searches a window for its bar of tabs, and counts them. `unmarked` as in
     /// `tabs`. It only looks into what can hold such a bar, so never into a
     /// document or a web page.
-    pub fn tab_bar(&self, unmarked: bool) -> Result<Option<(Element, usize)>, Unresponsive> {
+    pub fn tab_bar(&self, unmarked: bool) -> Result<Option<TabBar>, Unresponsive> {
         let mut level = vec![self.clone()];
         for _ in 0..TAB_BAR_DEPTH {
             let mut next = vec![];
@@ -147,9 +221,9 @@ impl Element {
                 for child in element.elements("AXChildren")? {
                     match child.string("AXRole")?.as_deref() {
                         Some("AXTabGroup") => {
-                            let count = child.tabs(unmarked)?;
-                            if count > 0 {
-                                return Ok(Some((child, count)));
+                            let bar = child.tabs(unmarked)?;
+                            if bar.count > 0 {
+                                return Ok(Some(bar));
                             }
                         }
                         Some("AXGroup" | "AXSplitGroup" | "AXToolbar") => next.push(child),
@@ -164,23 +238,25 @@ impl Element {
 
     /// On a bar of tabs: how many there are, also in groups. 0 if the bar is gone.
     /// `unmarked` also counts buttons that do not say that they are tabs.
-    pub fn tabs(&self, unmarked: bool) -> Result<usize, Unresponsive> {
-        let mut count = 0;
+    fn tabs(&self, unmarked: bool) -> Result<TabBar, Unresponsive> {
+        let mut bar = TabBar { groups: vec![], count: 0 };
         let mut groups = vec![self.clone()];
         while let Some(group) = groups.pop() {
-            for child in group.elements("AXChildren")? {
-                match child.string("AXRole")?.as_deref() {
+            let children = group.elements("AXChildren")?;
+            bar.groups.push((group, children.len()));
+            for child in children {
+                let [role, subrole] = child.attributes(["AXRole", "AXSubrole"])?.map(text);
+                match role.as_deref() {
                     Some("AXRadioButton") => {
-                        let marked = unmarked
-                            || child.string("AXSubrole")?.as_deref() == Some("AXTabButton");
-                        count += usize::from(marked);
+                        let marked = unmarked || subrole.as_deref() == Some("AXTabButton");
+                        bar.count += usize::from(marked);
                     }
                     Some("AXTabGroup" | "AXGroup") => groups.push(child),
                     _ => {}
                 }
             }
         }
-        Ok(count)
+        Ok(bar)
     }
 
     pub fn is_minimized(&self) -> bool {
@@ -251,6 +327,10 @@ impl Element {
         }
         Ok(out)
     }
+}
+
+fn text(value: Option<CFRetained<CFType>>) -> Option<String> {
+    Some(value?.downcast::<CFString>().ok()?.to_string())
 }
 
 /// Tells about new window titles of one app until it is dropped.
