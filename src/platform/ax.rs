@@ -1,15 +1,18 @@
 //! A small safe layer over the Accessibility API.
 
-use std::ptr::{NonNull, null};
-use std::sync::LazyLock;
+use std::ffi::c_void;
+use std::ptr::{NonNull, null, null_mut};
+use std::sync::{LazyLock, OnceLock};
 
 use objc2_application_services::{
-    AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue, AXValueType,
+    AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXObserver, AXUIElement, AXValue,
+    AXValueType,
 };
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CFURL, CGPoint, CGSize,
-    ConcreteType,
+    CFArray, CFBoolean, CFDictionary, CFRetained, CFRunLoop, CFString, CFType, CFURL, CGPoint,
+    CGSize, ConcreteType, kCFRunLoopCommonModes,
 };
+use objc2_core_foundation::{CFRunLoopMode, CFRunLoopSource};
 
 use super::private_symbol;
 use crate::geometry::Rect;
@@ -197,5 +200,73 @@ impl Element {
             }
         }
         Ok(out)
+    }
+}
+
+/// Tells about new window titles of one app until it is dropped.
+pub struct TitleObserver(CFRetained<AXObserver>);
+
+// SAFETY: run loops may be changed from any thread, and after it was set up the
+// observer is only moved to the main thread to be released there.
+unsafe impl Send for TitleObserver {}
+
+/// Runs on the main thread. `refcon` is the process of the app.
+unsafe extern "C-unwind" fn title_changed(
+    _: NonNull<AXObserver>,
+    _: NonNull<AXUIElement>,
+    _: NonNull<CFString>,
+    refcon: *mut c_void,
+) {
+    if let Some(changed) = CHANGED.get() {
+        changed(refcon.addr() as Pid);
+    }
+}
+
+static CHANGED: OnceLock<fn(Pid)> = OnceLock::new();
+
+impl TitleObserver {
+    /// Has `changed` called on the main thread from now on, always with the same
+    /// function. `None` if the app does not take part, or did not answer. Blocks
+    /// until it does, like other calls into apps.
+    pub fn new(pid: Pid, changed: fn(Pid)) -> Option<Self> {
+        _ = CHANGED.set(changed);
+        let mut observer = null_mut();
+        // SAFETY: the callback has the required signature, and `observer` is a
+        // valid out-pointer that receives a +1 reference.
+        let error =
+            unsafe { AXObserver::create(pid, Some(title_changed), NonNull::from(&mut observer)) };
+        if error != AXError::Success {
+            return None;
+        }
+        // SAFETY: as above.
+        let observer = unsafe { CFRetained::from_raw(NonNull::new(observer)?) };
+        let name = CFString::from_static_str("AXTitleChanged");
+        // Notifications of the windows reach the application's element, too.
+        // SAFETY: the callback does not follow the pointer, it is a number.
+        let error = unsafe {
+            let refcon = std::ptr::without_provenance_mut(pid as usize);
+            observer.add_notification(&Element::app(pid).0, &name, refcon)
+        };
+        if error != AXError::Success {
+            return None;
+        }
+        let this = Self(observer);
+        this.on_main_loop(CFRunLoop::add_source);
+        Some(this)
+    }
+
+    fn on_main_loop(&self, f: fn(&CFRunLoop, Option<&CFRunLoopSource>, Option<&CFRunLoopMode>)) {
+        // SAFETY: the observer is valid, and the mode is a constant.
+        let (source, mode) = unsafe { (self.0.run_loop_source(), kCFRunLoopCommonModes) };
+        if let Some(main) = CFRunLoop::main() {
+            f(&main, Some(&source), mode);
+            main.wake_up();
+        }
+    }
+}
+
+impl Drop for TitleObserver {
+    fn drop(&mut self) {
+        self.on_main_loop(CFRunLoop::remove_source);
     }
 }

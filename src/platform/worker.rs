@@ -49,7 +49,13 @@ pub struct Move {
 pub enum Request {
     Refresh(Observation),
     Arrange(Vec<Move>),
-    Act { pid: Pid, window: WindowId, action: WindowAction },
+    /// Titles of these apps may have changed. Takes effect with the next refresh.
+    Retitle(Vec<Pid>),
+    Act {
+        pid: Pid,
+        window: WindowId,
+        action: WindowAction,
+    },
 }
 
 /// What the worker found out.
@@ -85,6 +91,7 @@ fn run(rx: &Receiver<Request>, publish: impl Fn(Report)) {
                 }
                 Request::Act { pid, window, action } => worker.act(pid, window, action),
                 Request::Arrange(moves) => moves.iter().for_each(|m| worker.arrange(m)),
+                Request::Retitle(pids) => pids.into_iter().for_each(|pid| worker.retitle(pid)),
             }
         }
         if let Some(observation) = latest {
@@ -98,7 +105,8 @@ fn run(rx: &Receiver<Request>, publish: impl Fn(Report)) {
 }
 
 /// Only titles can change without the window server noticing. They are looked up
-/// when the pointer comes to the bar, so this is just to be safe.
+/// when the pointer comes to the bar, and while they label buttons the apps tell
+/// about new ones, so this is just to be safe.
 const REQUERY: Duration = Duration::from_secs(60);
 const BADGES: Duration = Duration::from_secs(4);
 /// After a change, ask again for this long: minimizing takes a moment.
@@ -112,6 +120,8 @@ struct AppState {
     changed: Instant,
     queried: Option<Instant>,
     retry_after: Option<Instant>,
+    /// The app said that something has changed.
+    stale: bool,
     /// The last answer, or `None` if there never was one.
     windows: Option<Vec<AxWindow>>,
 }
@@ -119,7 +129,8 @@ struct AppState {
 impl AppState {
     /// Whether to ask the app now.
     fn is_due(&self, now: Instant, thorough: bool) -> bool {
-        let fresh = !thorough && self.queried.is_some_and(|t| now - t < REQUERY);
+        let asked = self.queried.is_some_and(|t| now - t < REQUERY);
+        let fresh = !thorough && !self.stale && asked;
         let settled = now - self.changed > SETTLE;
         !(fresh && settled) && self.retry_after.is_none_or(|t| now >= t)
     }
@@ -257,11 +268,14 @@ impl Worker {
             .filter(|w| Some(w.pid) == seen.frontmost && w.on_screen)
             .find(|w| windows.iter().any(|x| x.id == w.id))
             .map(|w| w.id);
+        let front_to_back =
+            raw.iter().map(|w| w.id).filter(|id| windows.iter().any(|x| x.id == *id)).collect();
         Snapshot {
             apps: seen.apps,
             windows,
             frontmost: seen.frontmost,
             focused,
+            front_to_back,
             badges: self.badges.clone(),
             ax_trusted: trusted,
             jarred: HashSet::new(),
@@ -286,6 +300,7 @@ impl Worker {
             changed: now,
             queried: None,
             retry_after: None,
+            stale: false,
             windows: None,
         });
         if state.signature != signature {
@@ -299,6 +314,7 @@ impl Worker {
             Ok(list) => {
                 state.queried = Some(now);
                 state.retry_after = None;
+                state.stale = false;
                 let (infos, elements): (Vec<_>, Vec<_>) = list.into_iter().unzip();
                 self.elements.extend(infos.iter().map(|i| i.id).zip(elements));
                 state.windows = Some(infos);
@@ -371,6 +387,12 @@ impl Worker {
         }
     }
 
+    fn retitle(&mut self, pid: Pid) {
+        if let Some(state) = self.apps.get_mut(&pid) {
+            state.stale = true;
+        }
+    }
+
     /// Makes sure that the next refresh asks this app again.
     fn look_again(&mut self, pid: Pid) {
         if let Some(state) = self.apps.get_mut(&pid) {
@@ -394,8 +416,13 @@ mod tests {
             changed: at(0),
             queried: Some(at(0)),
             retry_after: None,
+            stale: false,
             windows: Some(vec![window.clone(), AxWindow { id: 2, ..window }]),
         };
+        assert!(!state.is_due(at(2000), false), "nothing new to ask about");
+        state.stale = true;
+        assert!(state.is_due(at(2000), false), "the app said that a title changed");
+        state.stale = false;
         state.expect(1, true);
         let minimized: Vec<bool> = state.windows.iter().flatten().map(|w| w.minimized).collect();
         assert_eq!(minimized, [true, false]);

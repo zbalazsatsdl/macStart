@@ -1,8 +1,8 @@
 //! What each bar shows, where the buttons go, and what a click means.
 
-use crate::config::{Alignment, PinsOn};
+use crate::config::{Alignment, Combine, PREDEFINED, PinsOn};
 use crate::geometry::Rect;
-use crate::model::{Display, DisplayId, Pid, Snapshot, Window};
+use crate::model::{Display, DisplayId, Pid, Snapshot, Window, WindowId};
 
 /// What a button stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,10 +24,10 @@ pub enum Kind {
 }
 
 /// One taskbar button: an application on one monitor, its minimized windows
-/// there, or something else that is always there.
+/// there, one window of either, or something else that is always there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
-    /// Tells the buttons of one bar apart. An app can have two of them.
+    /// Tells the buttons of one bar apart. An app can have several of them.
     pub id: String,
     pub kind: Kind,
     pub key: String,
@@ -58,6 +58,11 @@ pub struct Item {
     pub heat: f64,
     /// The paths of the apps in a jar.
     pub contents: Vec<String>,
+    /// The text next to the icon. Only the button of a single window has one.
+    pub label: Option<String>,
+    /// Another button of this app comes first, and carries what concerns the
+    /// whole app, so that it does not show once for every window.
+    pub extra: bool,
 }
 
 impl Item {
@@ -81,6 +86,8 @@ impl Item {
             launching: false,
             heat: 0.0,
             contents: vec![],
+            label: None,
+            extra: false,
         }
     }
 
@@ -117,7 +124,14 @@ impl Item {
 
     /// Pins can be put in another order.
     pub fn movable(&self) -> bool {
-        self.pinned && !self.minimized
+        self.pinned && !self.minimized && !self.beside_folders()
+    }
+
+    /// The predefined apps have a fixed place next to the folders once they are
+    /// pinned, also while they run.
+    fn beside_folders(&self) -> bool {
+        let predefined = || PREDEFINED.iter().any(|(key, _)| *key == self.key);
+        self.kind == Kind::App && self.pinned && !self.minimized && predefined()
     }
 }
 
@@ -148,14 +162,19 @@ pub fn shows_pins(display: &Display, pins_on: PinsOn) -> bool {
     display.primary || pins_on == PinsOn::AllMonitors
 }
 
-/// Puts the buttons that do not depend on what is running around the others.
+/// Puts the buttons that do not depend on what is running around the others, and
+/// the predefined apps between the jars and the folders.
 pub fn furnish(apps: Vec<Item>, warn: bool, places: &[Item]) -> Vec<Item> {
     let mut out = vec![Item::launcher()];
     if warn {
         out.push(Item::warning());
     }
-    out.extend(apps);
-    out.extend(places.iter().cloned());
+    let (beside, others): (Vec<Item>, Vec<Item>) = apps.into_iter().partition(Item::beside_folders);
+    out.extend(others);
+    let jars = places.iter().take_while(|p| matches!(p.kind, Kind::Jar { .. })).count();
+    out.extend_from_slice(&places[..jars]);
+    out.extend(beside);
+    out.extend_from_slice(&places[jars..]);
     out
 }
 
@@ -229,11 +248,94 @@ pub fn items_for(
     items
 }
 
+/// The same buttons, but with one for each window in place of those of apps that
+/// have windows here. They stay together, oldest window first.
+pub fn split(items: &[Item], focused: Option<WindowId>) -> Vec<Item> {
+    // Minimized windows come after the button that their app already has.
+    let has_main = |key: &str| items.iter().any(|i| !i.minimized && i.key == key);
+    let mut out = vec![];
+    for item in items {
+        if item.kind != Kind::App || item.windows.is_empty() {
+            out.push(item.clone());
+            continue;
+        }
+        let later = item.minimized && has_main(&item.key);
+        out.extend(item.windows.iter().enumerate().map(|(i, w)| {
+            // A label is one line.
+            let title = w.title.as_deref().unwrap_or(&item.name).replace(['\n', '\r', '\t'], " ");
+            Item {
+                id: format!("window {}", w.id),
+                windows: vec![w.clone()],
+                active: item.active && focused == Some(w.id),
+                badge: item.badge.clone().filter(|_| i == 0),
+                label: Some(title),
+                extra: later || i > 0,
+                ..item.clone()
+            }
+        }));
+    }
+    out
+}
+
+/// What one bar can show: the usual buttons, and those with labels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Buttons {
+    pub combined: Vec<Item>,
+    /// One for each window. Empty if windows are always combined.
+    pub labeled: Vec<Item>,
+}
+
+impl Buttons {
+    /// Puts together what a bar can show. `mark` adds what is known about an app
+    /// beyond its windows.
+    pub fn new(
+        apps: Vec<Item>,
+        focused: Option<WindowId>,
+        combine: Combine,
+        warn: bool,
+        places: &[Item],
+        mut mark: impl FnMut(&mut Item),
+    ) -> Self {
+        let mut finish = |mut apps: Vec<Item>| {
+            apps.iter_mut().for_each(&mut mark);
+            furnish(apps, warn, places)
+        };
+        let labeled = match combine {
+            Combine::Always => vec![],
+            _ => finish(split(&apps, focused)),
+        };
+        Self { combined: finish(apps), labeled }
+    }
+
+    /// The buttons to show in this row. It depends on nothing that happened
+    /// before, so it cannot go back and forth.
+    pub fn choose(&self, combine: Combine, row: &Row) -> &[Item] {
+        let labels = match combine {
+            Combine::Always => false,
+            Combine::WhenFull => row.fits(&self.labeled),
+            Combine::Never => true,
+        };
+        if labels { &self.labeled } else { &self.combined }
+    }
+}
+
+/// The pins in the order of their buttons. An app with several buttons counts once.
+pub fn pin_order(items: &[Item]) -> Vec<String> {
+    let mut order: Vec<String> = vec![];
+    for item in items.iter().filter(|i| i.movable()) {
+        if !order.contains(&item.key) {
+            order.push(item.key.clone());
+        }
+    }
+    order
+}
+
 /// The buttons that have a separator in front of them: the first minimized one,
-/// and the first of the jars, the folders and the Trash.
+/// and the first of the jars, the predefined apps, the folders and the Trash.
 pub fn splits(items: &[Item]) -> Vec<usize> {
     let section = |item: &Item| match item.kind {
         Kind::Jar { .. } | Kind::Folder | Kind::Trash { .. } => 2,
+        _ if item.beside_folders() => 2,
         _ => i32::from(item.minimized),
     };
     (1..items.len()).filter(|i| section(&items[*i]) != section(&items[i - 1])).collect()
@@ -259,6 +361,101 @@ pub fn click(item: &Item, snapshot: &Snapshot) -> Click {
         [w] => Click::Raise(w.clone()),
         _ => Click::ChooseWindow,
     }
+}
+
+/// How many buttons have a number key.
+pub const NUMBERS: usize = 10;
+
+/// The buttons that have a number, in the order of the digits: the first apps
+/// among those with a place on the bar. `room` is how many buttons have one.
+pub fn numbered(items: &[Item], room: usize) -> Vec<usize> {
+    let apps = items.iter().take(room).enumerate().filter(|(_, i)| i.kind == Kind::App);
+    apps.map(|(i, _)| i).take(NUMBERS).collect()
+}
+
+/// The monitor that the user is working on: that of the focused window, or else
+/// the one with the pointer, or else the primary one.
+pub fn keyboard_display(
+    snapshot: &Snapshot,
+    pointer: Option<DisplayId>,
+    displays: &[Display],
+) -> Option<DisplayId> {
+    let focused = snapshot.windows.iter().find(|w| snapshot.focused == Some(w.id));
+    focused
+        .and_then(|w| display_of(&w.bounds, displays))
+        .or(pointer)
+        .or_else(|| displays.iter().find(|d| d.primary).map(|d| d.id))
+}
+
+/// What a number key did to a window, while snapshots may not show it yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Press {
+    window: WindowId,
+    minimized: bool,
+    /// What can still be focused in a snapshot that lags behind: what was
+    /// focused before, and what was raised on the way, oldest first.
+    behind: Vec<Option<WindowId>>,
+}
+
+impl Press {
+    /// What to remember about a press that followed `last`, which has to be
+    /// ahead of the snapshot.
+    pub fn after(click: &Click, last: Option<Press>, snapshot: &Snapshot) -> Option<Press> {
+        let (window, minimized) = match click {
+            Click::Raise(w) => (w.id, false),
+            Click::Minimize(w) => (w.id, true),
+            Click::Open | Click::ChooseWindow => return None,
+        };
+        let mut behind = last.as_ref().map_or_else(Vec::new, |l| l.behind.clone());
+        behind.push(snapshot.focused);
+        behind.extend(last.map(|l| Some(l.window)));
+        if minimized {
+            behind.push(Some(window));
+        }
+        Some(Press { window, minimized, behind })
+    }
+
+    /// Whether the snapshot still has to catch up. It does not if it shows the
+    /// window in front as wanted, or if the focus went somewhere else.
+    pub fn is_ahead_of(&self, snapshot: &Snapshot) -> bool {
+        let arrived = !self.minimized && snapshot.focused == Some(self.window);
+        !arrived && self.behind.contains(&snapshot.focused)
+    }
+}
+
+/// What a number key does. It is like a click, except that it goes through the
+/// windows of a button one by one instead of asking which one is meant. `last`
+/// is the press that the snapshot does not show yet.
+pub fn press(item: &Item, snapshot: &Snapshot, last: Option<&Press>) -> Click {
+    let windows = item.windows.as_slice();
+    if let [] | [_] = windows {
+        return match (windows.first(), last) {
+            (Some(w), Some(last)) if last.window == w.id && !last.minimized => {
+                Click::Minimize(w.clone())
+            }
+            (Some(w), Some(_)) => Click::Raise(w.clone()),
+            _ => click(item, snapshot),
+        };
+    }
+    let focused = match last {
+        Some(last) if last.minimized => snapshot.focused.filter(|f| *f != last.window),
+        Some(last) => Some(last.window),
+        None => snapshot.focused,
+    };
+    let of_item = |id: WindowId| windows.iter().position(|w| w.id == id);
+    let next = match focused.and_then(of_item) {
+        Some(i) => (i + 1) % windows.len(),
+        None => {
+            // The one that was in front last, counting what was just raised.
+            let raised = last.into_iter().flat_map(|l| {
+                let now = (!l.minimized).then_some(l.window);
+                now.into_iter().chain(l.behind.iter().rev().copied().flatten())
+            });
+            let mut recent = raised.chain(snapshot.front_to_back.iter().copied());
+            recent.find_map(of_item).unwrap_or(0)
+        }
+    };
+    Click::Raise(windows[next].clone())
 }
 
 const MIN_BUTTON_WIDTH: f64 = 30.0;
@@ -296,6 +493,99 @@ pub fn button_frames(
             Rect::new(start + i as f64 * width + gap, 0.0, width, bar_height)
         })
         .collect()
+}
+
+/// Between two icons.
+pub const SPACING: f64 = 16.0;
+/// No label gets more room for its text than this.
+const WIDEST_TEXT: f64 = 110.0;
+/// Between an icon and its label.
+pub const LABEL_GAP: f64 = 6.0;
+/// Narrower text than this is not worth showing.
+const SHORTEST_TEXT: f64 = 16.0;
+/// With less text than this, windows are better combined.
+const READABLE_TEXT: f64 = 64.0;
+
+/// How much room a button has for text. `compact` is the width of a button
+/// without any.
+pub fn text_room(width: f64, compact: f64) -> Option<f64> {
+    Some(width - compact - LABEL_GAP).filter(|room| *room >= SHORTEST_TEXT)
+}
+
+/// What the buttons of one bar have to fit into.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    /// The width of a button that only has an icon.
+    pub compact: f64,
+    pub max_width: f64,
+    /// Kept free at the right end while there are labels, for slices of windows.
+    pub reserve: f64,
+    pub height: f64,
+    pub alignment: Alignment,
+}
+
+impl Row {
+    /// How wide each labeled button could be, if there are any.
+    fn share(&self, items: &[Item]) -> Option<f64> {
+        let labeled = items.iter().filter(|i| i.label.is_some()).count();
+        let icons = self.compact * (items.len() - labeled) as f64;
+        let gap = SEPARATOR * splits(items).len() as f64;
+        let left = self.max_width - 2.0 * PADDING - gap - self.reserve - icons;
+        (labeled > 0).then(|| (left / labeled as f64).floor())
+    }
+
+    /// Whether all labels can be read.
+    pub fn fits(&self, items: &[Item]) -> bool {
+        let readable = self.compact + LABEL_GAP + READABLE_TEXT;
+        self.share(items).is_none_or(|share| share >= readable)
+    }
+
+    fn widest(&self) -> f64 {
+        self.compact + LABEL_GAP + WIDEST_TEXT
+    }
+
+    /// The frames of these buttons. Labeled ones share what the others leave, and
+    /// shrink together. Once they are as narrow as an icon, all buttons are
+    /// treated the same, as by `button_frames`.
+    pub fn frames(&self, items: &[Item]) -> Vec<Rect> {
+        let splits = splits(items);
+        let Some(share) = self.share(items).filter(|share| *share > self.compact) else {
+            return button_frames(
+                items.len(),
+                &splits,
+                self.compact,
+                self.max_width,
+                self.height,
+                self.alignment,
+            );
+        };
+        let width = |item: &Item| match item.label {
+            Some(_) => share.min(self.widest()),
+            None => self.compact,
+        };
+        let total: f64 = items.iter().map(width).sum();
+        let total = total + SEPARATOR * splits.len() as f64;
+        let start = match self.alignment {
+            Alignment::Left => PADDING,
+            Alignment::Center => ((self.max_width - total) / 2.0)
+                .round()
+                .min(self.max_width - PADDING - self.reserve - total)
+                .max(PADDING),
+        };
+        let mut x = start;
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                if splits.contains(&i) {
+                    x += SEPARATOR;
+                }
+                let frame = Rect::new(x, 0.0, width(item), self.height);
+                x = frame.right();
+                frame
+            })
+            .collect()
+    }
 }
 
 /// Where slices of windows go: next to each other at the right end of the bar,
@@ -430,17 +720,57 @@ impl Band {
     }
 }
 
+/// The first and last of the buttons that move together with the one at `i`: all
+/// of one pinned app.
+fn group(items: &[Item], i: usize) -> (usize, usize) {
+    let same = |j: &usize| items[*j].movable() && items[*j].key == items[i].key;
+    let first = (0..i).rev().take_while(same).last().unwrap_or(i);
+    let last = (i + 1..items.len()).take_while(same).last().unwrap_or(i);
+    (first, last)
+}
+
 /// Where a pin lands when the button at `from` is dragged so that its center is
-/// at `x`. Only pinned buttons can be displaced.
+/// at `x`. Only pinned buttons can be displaced, and those of one app stay
+/// together.
 pub fn drop_index(frames: &[Rect], items: &[Item], from: usize, x: f64) -> usize {
-    let mut to = from;
-    while to > 0 && items[to - 1].movable() && x < frames[to - 1].center().0 {
-        to -= 1;
+    let (first, last) = group(items, from);
+    // There may be no room for all of them.
+    let count = items.len().min(frames.len());
+    // Where the outermost buttons of the group would be centered.
+    let leading = x - (frames[from].x - frames[first].x);
+    let trailing = x + (frames[last.min(count - 1)].x - frames[from].x);
+    let middle = |(a, b): (usize, usize)| f64::midpoint(frames[a].x, frames[b].right());
+    let mut start = first;
+    while start > 0 && items[start - 1].movable() {
+        let other = group(items, start - 1);
+        if leading >= middle(other) {
+            break;
+        }
+        start = other.0;
     }
-    while to + 1 < frames.len() && items[to + 1].movable() && x > frames[to + 1].center().0 {
-        to += 1;
+    if start == first {
+        let mut end = last;
+        while end + 1 < count && items[end + 1].movable() {
+            let other = group(items, end + 1);
+            if other.1 >= count || trailing <= middle(other) {
+                break;
+            }
+            start += other.1 - other.0 + 1;
+            end = other.1;
+        }
     }
-    to
+    start + (from - first)
+}
+
+/// Moves the button at `from` to `to`, together with the others of its app.
+pub fn move_pin(items: &mut [Item], from: usize, to: usize) {
+    let (first, last) = group(items, from);
+    let size = last - first + 1;
+    if to > from {
+        items[first..=last + (to - from)].rotate_left(size);
+    } else {
+        items[first - (from - to)..=last].rotate_right(size);
+    }
 }
 
 #[cfg(test)]
@@ -638,6 +968,44 @@ mod tests {
     }
 
     #[test]
+    fn pinned_predefined_apps_sit_between_the_jars_and_the_folders() {
+        const PHOTOS: &str = "com.apple.Photos";
+        let d = displays();
+        let s = Snapshot {
+            apps: vec![app(1, "a"), app(2, PHOTOS)],
+            windows: vec![
+                window(1, 1, 0.0),
+                window(2, 2, 0.0),
+                window(3, 2, 0.0),
+                Window { minimized: true, ..window(4, 2, 0.0) },
+            ],
+            ..Default::default()
+        };
+        let places =
+            [Item::jar(1, false, "j", vec![]), Item::folder("/tmp", "tmp"), Item::trash(true)];
+        let bar = |pins: &[Pin], combine| {
+            let apps = items_for(&d[0], &d, &s, pins, PinsOn::AllMonitors);
+            let buttons = Buttons::new(apps, None, combine, false, &places, |_| {});
+            if combine == Combine::Never { buttons.labeled } else { buttons.combined }
+        };
+        let pins = [pin("p"), pin(PHOTOS), pin("q")];
+        let items = bar(&pins, Combine::Always);
+        let minimized = format!("minimized {PHOTOS}");
+        assert_eq!(
+            ids(&items)[1..],
+            ["p", "q", "a", &minimized, "jar 1", PHOTOS, "folder /tmp", "macstart trash"]
+        );
+        assert_eq!(splits(&items), [4, 5], "they share the section of the folders");
+        assert!(items[6].open && !items[6].movable());
+        assert_eq!(pin_order(&items), ["p", "q"]);
+        let labeled = bar(&pins, Combine::Never);
+        assert_eq!(ids(&labeled)[5..8], ["jar 1", "window 2", "window 3"]);
+        assert_eq!(splits(&labeled), [4, 5]);
+        // Without a pin it is an app like any other.
+        assert_eq!(ids(&bar(&[], Combine::Always))[1..3], ["a", PHOTOS]);
+    }
+
+    #[test]
     fn separator_takes_room_between_the_buttons() {
         let f = |n, w| button_frames(n, &[2], BUTTON_WIDTH, w, 48.0, Alignment::Center);
         let three = f(3, 1000.0);
@@ -664,6 +1032,120 @@ mod tests {
         assert_eq!(click(&item(&s), &s), Click::ChooseWindow);
         s.windows.clear();
         assert_eq!(click(&item(&s), &s), Click::Open);
+    }
+
+    #[test]
+    fn numbers_go_to_the_apps_that_have_room_up_to_ten() {
+        let mut items = vec![Item::launcher(), Item::warning()];
+        items.extend((0..12).map(|i| Item::new(&format!("a{i}"), "a", None, true)));
+        items.insert(4, Item::jar(1, false, "j", vec![]));
+        items.push(Item::folder("/f", "f"));
+        items.push(Item::trash(false));
+        assert_eq!(numbered(&items, items.len()), [2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(numbered(&items, 6), [2, 3, 5], "the rest has no room");
+        assert!(numbered(&items, 0).is_empty());
+    }
+
+    #[test]
+    fn every_labeled_window_and_minimized_button_has_its_own_number() {
+        let (mut snapshot, _) = several(&[]);
+        snapshot.windows[3].minimized = true;
+        let d = displays();
+        let apps = items_for(&d[0], &d, &snapshot, &[], PinsOn::AllMonitors);
+        assert_eq!(apps.len(), 2, "one for each app");
+        let split = furnish(split(&apps, None), false, &[Item::trash(false)]);
+        assert!(split.iter().any(|i| i.minimized));
+        assert_eq!(numbered(&split, split.len()), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_keys_are_for_the_bar_the_user_works_on() {
+        let s = Snapshot {
+            windows: vec![window(7, 1, 2000.0)],
+            focused: Some(7),
+            ..Default::default()
+        };
+        let idle = Snapshot::default();
+        assert_eq!(keyboard_display(&s, Some(1), &displays()), Some(2));
+        assert_eq!(keyboard_display(&idle, Some(2), &displays()), Some(2));
+        assert_eq!(keyboard_display(&idle, None, &displays()), Some(1));
+        assert_eq!(keyboard_display(&idle, None, &[]), None);
+    }
+
+    /// A button with these windows, and a snapshot with them on screen.
+    fn button(ids: &[WindowId], focused: Option<WindowId>) -> (Item, Snapshot) {
+        let mut item = Item::new("a", "a", None, false);
+        item.windows = ids.iter().map(|id| window(*id, 1, 0.0)).collect();
+        let snapshot = Snapshot {
+            windows: item.windows.clone(),
+            front_to_back: ids.to_vec(),
+            focused,
+            ..Default::default()
+        };
+        (item, snapshot)
+    }
+
+    /// Presses the key of a button several times before the snapshot changes,
+    /// and tells what happened each time.
+    fn presses(item: &Item, snapshot: &Snapshot, times: usize) -> Vec<(char, WindowId)> {
+        let mut last: Option<Press> = None;
+        (0..times)
+            .map(|_| {
+                let held = last.take().filter(|p| p.is_ahead_of(snapshot));
+                let click = press(item, snapshot, held.as_ref());
+                last = Press::after(&click, held, snapshot);
+                match click {
+                    Click::Raise(w) => ('r', w.id),
+                    Click::Minimize(w) => ('m', w.id),
+                    Click::Open => ('o', 0),
+                    Click::ChooseWindow => panic!("a key never asks"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_key_opens_raises_and_minimizes_like_a_click() {
+        let (none, s) = button(&[], None);
+        assert_eq!(press(&none, &s, None), Click::Open);
+        let (one, s) = button(&[1], Some(9));
+        assert_eq!(presses(&one, &s, 4), [('r', 1), ('m', 1), ('r', 1), ('m', 1)]);
+        let (one, s) = button(&[1], Some(1));
+        assert_eq!(presses(&one, &s, 3), [('m', 1), ('r', 1), ('m', 1)]);
+    }
+
+    #[test]
+    fn a_key_raises_the_window_that_was_in_front_last_and_then_goes_round() {
+        let (item, mut s) = button(&[1, 2, 3], Some(9));
+        s.front_to_back = vec![9, 2, 3, 1];
+        assert_eq!(presses(&item, &s, 4), [('r', 2), ('r', 3), ('r', 1), ('r', 2)]);
+        s.focused = Some(3);
+        assert_eq!(press(&item, &s, None), Click::Raise(item.windows[0].clone()));
+    }
+
+    #[test]
+    fn the_snapshot_catches_up_with_the_presses_one_by_one() {
+        let (item, mut s) = button(&[1, 2, 3], Some(9));
+        let raise = |i: usize| Click::Raise(item.windows[i].clone());
+        let first = Press::after(&raise(0), None, &s).unwrap();
+        let second = Press::after(&raise(1), Some(first), &s).unwrap();
+        s.focused = Some(1);
+        assert!(second.is_ahead_of(&s), "only the first press shows");
+        assert_eq!(press(&item, &s, Some(&second)), raise(2));
+        s.focused = Some(2);
+        assert!(!second.is_ahead_of(&s), "both show");
+        s.focused = Some(3);
+        assert!(!second.is_ahead_of(&s), "the user did something else");
+    }
+
+    #[test]
+    fn a_window_that_was_just_raised_counts_as_the_one_in_front_last() {
+        let (item, s) = button(&[1, 2], Some(9));
+        let (other, _) = button(&[5], None);
+        let raised = Press::after(&Click::Raise(item.windows[1].clone()), None, &s);
+        let away = press(&other, &s, raised.as_ref());
+        let away = Press::after(&away, raised, &s);
+        assert_eq!(press(&item, &s, away.as_ref()), Click::Raise(item.windows[1].clone()));
     }
 
     #[test]
@@ -695,6 +1177,238 @@ mod tests {
         assert_eq!(drop_index(&frames, &items, 0, 9999.0), 2);
         assert_eq!(drop_index(&frames, &items, 2, 0.0), 0);
         assert_eq!(drop_index(&frames, &items, 1, frames[1].center().0 + 5.0), 1);
+    }
+
+    /// An app with three windows and one with a single window, both pinned or
+    /// not, on the first monitor.
+    fn several(pins: &[Pin]) -> (Snapshot, Vec<Item>) {
+        let d = displays();
+        let titled =
+            |id, pid, title: &str| Window { title: Some(title.into()), ..window(id, pid, 0.0) };
+        let mut s = Snapshot {
+            apps: vec![app(1, "a"), app(2, "b")],
+            windows: vec![
+                titled(7, 1, "third"),
+                titled(3, 1, "first\nline"),
+                window(5, 1, 0.0),
+                window(4, 2, 0.0),
+            ],
+            focused: Some(5),
+            ..Default::default()
+        };
+        s.badges.insert("/a".into(), "2".into());
+        let items = items_for(&d[0], &d, &s, pins, PinsOn::AllMonitors);
+        (s, items)
+    }
+
+    fn ids(items: &[Item]) -> Vec<&str> {
+        items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    fn row(max_width: f64, alignment: Alignment) -> Row {
+        Row { compact: 44.0, max_width, reserve: 0.0, height: 48.0, alignment }
+    }
+
+    #[test]
+    fn each_window_gets_a_labeled_button_at_its_apps_place() {
+        let (s, combined) = several(&[pin("a"), pin("away")]);
+        let items = split(&furnish(combined, false, &[Item::trash(false)]), s.focused);
+        let expected = [
+            "macstart launcher",
+            "window 3",
+            "window 5",
+            "window 7",
+            "away",
+            "window 4",
+            "macstart trash",
+        ];
+        assert_eq!(ids(&items), expected, "oldest first, where the app was");
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_deref()).collect();
+        let expected = [None, Some("first line"), Some("a"), Some("third"), None, Some("b"), None];
+        assert_eq!(labels, expected, "one line, and the app's name without a title");
+        assert!(items[1..4].iter().all(|i| i.windows.len() == 1 && i.key == "a" && i.pinned));
+        assert_eq!(
+            items.iter().filter(|i| i.active).map(|i| &i.id).collect::<Vec<_>>(),
+            ["window 5"]
+        );
+        let badges: Vec<_> = items.iter().filter(|i| i.badge.is_some()).map(|i| &i.id).collect();
+        assert_eq!(badges, ["window 3"]);
+        assert_eq!(items.iter().filter(|i| i.extra).count(), 2);
+        assert_eq!(click(&items[2], &s), Click::Minimize(s.windows[2].clone()));
+        assert_eq!(click(&items[1], &s), Click::Raise(s.windows[1].clone()));
+    }
+
+    #[test]
+    fn minimized_windows_are_split_after_the_separator_and_keep_their_ids() {
+        let d = displays();
+        let (mut s, before) = several(&[]);
+        let before = split(&before, s.focused);
+        for w in &mut s.windows[..2] {
+            w.minimized = true;
+        }
+        let items = split(&items_for(&d[0], &d, &s, &[], PinsOn::AllMonitors), s.focused);
+        assert_eq!(ids(&items), ["window 5", "window 4", "window 3", "window 7"]);
+        assert_eq!(splits(&items), [2]);
+        assert!(items[2].minimized && items[2].label.is_some() && !items[2].movable());
+        assert!(items[2].extra && items[2].badge.is_none(), "the app has a button before");
+        let mut now = ids(&items);
+        let mut then = ids(&before);
+        now.sort_unstable();
+        then.sort_unstable();
+        assert_eq!(now, then);
+        // With all of them minimized, the first one stands for the app.
+        s.windows.iter_mut().for_each(|w| w.minimized = true);
+        let items = split(&items_for(&d[0], &d, &s, &[], PinsOn::AllMonitors), s.focused);
+        assert_eq!(items.iter().filter(|i| !i.extra).count(), 2);
+        assert_eq!(items[0].badge.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn apps_without_windows_stay_icons() {
+        let d = displays();
+        let s = Snapshot { apps: vec![app(1, "finder")], frontmost: Some(1), ..Default::default() };
+        let items = items_for(&d[0], &d, &s, &[pin("p")], PinsOn::AllMonitors);
+        assert_eq!(split(&items, None), items);
+    }
+
+    #[test]
+    fn windows_are_combined_when_labels_could_not_be_read() {
+        let (s, apps) = several(&[]);
+        let buttons = |combine| Buttons::new(apps.clone(), s.focused, combine, false, &[], |_| {});
+        let full = buttons(Combine::WhenFull);
+        // Four labels of at least 114, one icon and the padding.
+        let enough = 4.0 * 114.0 + 44.0 + 2.0 * PADDING;
+        let choose = |width| full.choose(Combine::WhenFull, &row(width, Alignment::Center)).len();
+        assert_eq!((choose(enough), choose(enough - 1.0)), (5, 3));
+        let narrow = row(200.0, Alignment::Center);
+        assert_eq!(buttons(Combine::Never).choose(Combine::Never, &narrow).len(), 5);
+        let always = buttons(Combine::Always);
+        assert!(always.labeled.is_empty());
+        assert_eq!(always.choose(Combine::Always, &row(5000.0, Alignment::Center)).len(), 3);
+        // Slices of windows take room, too.
+        let slices = Row { reserve: 1.0, ..row(enough, Alignment::Center) };
+        assert_eq!(full.choose(Combine::WhenFull, &slices).len(), 3);
+    }
+
+    #[test]
+    fn marks_are_added_to_every_button_of_both_kinds() {
+        let (s, apps) = several(&[]);
+        let buttons = Buttons::new(apps, s.focused, Combine::Never, false, &[], |item| {
+            item.watched = item.windows.iter().any(|w| w.id == 7);
+        });
+        let watched = |items: &[Item]| -> Vec<String> {
+            items.iter().filter(|i| i.watched).map(|i| i.id.clone()).collect()
+        };
+        assert_eq!(watched(&buttons.combined), ["a"]);
+        assert_eq!(watched(&buttons.labeled), ["window 7"]);
+    }
+
+    #[test]
+    fn labeled_buttons_share_what_the_icons_leave() {
+        let (s, apps) = several(&[pin("a"), pin("away")]);
+        let places = [Item::trash(false)];
+        let items = Buttons::new(apps, s.focused, Combine::Never, false, &places, |_| {}).labeled;
+        for alignment in [Alignment::Left, Alignment::Center] {
+            let mut last = 0.0;
+            for width in 0..1500 {
+                let max = f64::from(width);
+                let frames = row(max, alignment).frames(&items);
+                for pair in frames.windows(2) {
+                    assert!(pair[0].right() <= pair[1].x + 1e-9, "overlap at {max}");
+                }
+                if let (Some(first), Some(end)) = (frames.first(), frames.last()) {
+                    assert!(
+                        first.x >= PADDING - 0.5 && end.right() <= max - PADDING + 0.5,
+                        "{max}"
+                    );
+                }
+                assert!(frames.iter().all(|f| f.w <= 160.0), "{max}");
+                if frames.len() == items.len() {
+                    let labeled: Vec<f64> = frames
+                        .iter()
+                        .zip(&items)
+                        .filter(|(_, i)| i.label.is_some())
+                        .map(|(f, _)| f.w)
+                        .collect();
+                    assert!(labeled.iter().all(|w| *w == labeled[0]), "evenly at {max}");
+                    assert!(labeled[0] >= last, "they only grow with the bar");
+                    last = labeled[0];
+                    for (f, i) in frames.iter().zip(&items) {
+                        assert!(i.label.is_some() || f.w <= 44.0);
+                    }
+                }
+            }
+        }
+        let wide = row(1400.0, Alignment::Center).frames(&items);
+        assert_eq!((wide[0].w, wide[1].w), (44.0, 160.0));
+        assert!((wide[0].x - (1400.0 - wide[6].right())).abs() <= 1.0, "centered");
+        assert_eq!(wide[5].right() + SEPARATOR, wide[6].x);
+        assert_eq!(row(1400.0, Alignment::Left).frames(&items)[0].x, PADDING);
+        assert!(row(150.0, Alignment::Left).frames(&items).len() < items.len(), "overflow");
+    }
+
+    #[test]
+    fn labeled_buttons_leave_the_reserved_end_free() {
+        let (s, apps) = several(&[]);
+        let items = split(&apps, s.focused);
+        for max_width in [600.0, 760.0, 1200.0] {
+            for alignment in [Alignment::Left, Alignment::Center] {
+                let row = Row { reserve: 200.0, ..row(max_width, alignment) };
+                let end = row.frames(&items).last().unwrap().right();
+                assert!(end <= max_width - PADDING - 200.0 + 0.5, "{max_width}: {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_needs_some_room() {
+        assert_eq!(text_room(44.0, 44.0), None);
+        assert_eq!(text_room(65.0, 44.0), None);
+        assert_eq!(text_room(160.0, 44.0), Some(110.0));
+    }
+
+    #[test]
+    fn a_pin_whose_buttons_do_not_all_fit_can_still_be_dragged() {
+        let (s, apps) = several(&[pin("x"), pin("a")]);
+        let items = split(&apps, s.focused);
+        let frames = &row(2000.0, Alignment::Left).frames(&items)[..3];
+        assert_eq!(drop_index(frames, &items, 2, 5000.0), 2);
+        assert_eq!(drop_index(frames, &items, 2, -500.0), 1);
+    }
+
+    #[test]
+    fn several_buttons_of_one_pin_move_together_and_count_once() {
+        let (s, apps) = several(&[pin("x"), pin("a"), pin("y")]);
+        let items = split(&apps, s.focused);
+        let start = ["x", "window 3", "window 5", "window 7", "y", "window 4"];
+        assert_eq!(ids(&items), start);
+        assert_eq!(pin_order(&items), ["x", "a", "y"]);
+        let row = row(2000.0, Alignment::Left);
+        let drag = |items: &mut Vec<Item>, from: usize, x: f64| {
+            let to = drop_index(&row.frames(items), items, from, x);
+            if to != from {
+                move_pin(items, from, to);
+            }
+            to
+        };
+        // The middle button of the group, pulled to either end.
+        for (x, to, order) in [(-500.0, 1, ["a", "x", "y"]), (5000.0, 3, ["x", "y", "a"])] {
+            let mut moved = items.clone();
+            assert_eq!(drag(&mut moved, 2, x), to);
+            assert_eq!(moved[to].id, "window 5");
+            assert_eq!(pin_order(&moved), order);
+            assert_eq!(moved.last().unwrap().id, "window 4", "not pinned");
+        }
+        // A single pin jumps over the whole group or not at all.
+        let frames = row.frames(&items);
+        let middle = frames[2].center().0;
+        let mut moved = items.clone();
+        assert_eq!(drag(&mut moved, 0, middle - 5.0), 0);
+        assert_eq!(drag(&mut moved, 0, middle + 5.0), 3);
+        assert_eq!(ids(&moved), ["window 3", "window 5", "window 7", "x", "y", "window 4"]);
+        assert_eq!(drag(&mut moved, 3, middle + 5.0), 3, "and it does not flicker back");
+        assert_eq!(drag(&mut moved, 3, -500.0), 0);
+        assert_eq!(moved, items);
     }
 
     /// Rows that are centered, against the left edge, and nearly full.

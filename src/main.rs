@@ -11,6 +11,7 @@ mod jars;
 mod launches;
 mod layout;
 mod model;
+mod numbers;
 mod places;
 mod platform;
 mod rewind;
@@ -32,7 +33,7 @@ Usage: macstart [option]
 
   (no option)      run the taskbar
   --dump           print what each monitor's bar would show, then exit
-  --render DIR     draw the bars to PNG files in DIR, then exit
+  --render DIR     draw the bars and the settings to PNG files in DIR, then exit
   --restore-dock   bring back the macOS Dock if MacStart could not do so
   --help           show this text";
 

@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 
+use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
@@ -13,15 +14,16 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
 
 use crate::app;
 use crate::config::Config;
-use crate::layout::{Item, Kind, furnish, items_for, shows_pins};
+use crate::layout::{Buttons, Kind, items_for, shows_pins};
 use crate::model::{Display, Snapshot};
 use crate::platform::dock;
 use crate::platform::worker::Worker;
 use crate::ui::bar::BarView;
 use crate::ui::flyout::FlyoutView;
+use crate::ui::settings::{SettingsWindow, Status};
 use crate::{jars, places};
 
-fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Vec<Item>)>) {
+fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Buttons)>) {
     let config = Config::load(&Config::path());
     let pins = app::resolve_pins(&config.pins.clone().unwrap_or_else(dock::pinned_apps));
     let mut snapshot = Worker::new().snapshot(app::observe());
@@ -39,17 +41,34 @@ fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Vec<Item>)>) 
             let apps = items_for(d, &displays, &snapshot, &pins, config.pins_on);
             let places = if shows_pins(d, config.pins_on) { &places } else { &jars };
             let warn = config.warn_accessibility && !snapshot.ax_trusted;
-            (d.clone(), furnish(apps, warn, places))
+            let buttons =
+                Buttons::new(apps, snapshot.focused, config.combine, warn, places, |_| {});
+            (d.clone(), buttons)
         })
         .collect();
     (config, snapshot, bars)
 }
 
+/// A bar as wide as the monitor, which picks the buttons that fit.
+fn bar(
+    mtm: MainThreadMarker,
+    config: &Config,
+    display: &Display,
+    buttons: &Buttons,
+) -> Retained<BarView> {
+    let view = BarView::new(mtm, display.id, config);
+    view.setFrameSize(NSSize::new(display.bounds.w, view.wanted_height()));
+    view.set_items(buttons.clone());
+    view
+}
+
 /// Prints the contents of every bar.
 pub fn dump(mtm: MainThreadMarker) {
-    let (_, snapshot, bars) = look(mtm);
+    NSApplication::sharedApplication(mtm);
+    let (config, snapshot, bars) = look(mtm);
     println!("accessibility: {}", if snapshot.ax_trusted { "granted" } else { "not granted" });
-    for (display, items) in bars {
+    for (display, buttons) in bars {
+        let items = bar(mtm, &config, &display, &buttons).items();
         let primary = if display.primary { ", primary" } else { "" };
         println!("\n{} (display {}{primary})", display.name, display.id);
         for item in items {
@@ -66,7 +85,8 @@ pub fn dump(mtm: MainThreadMarker) {
                 _ => "pinned",
             };
             let badge = item.badge.map(|b| format!(" [{b}]")).unwrap_or_default();
-            println!("  {state:<9} {}{badge}", item.name);
+            let labeled = if item.label.is_some() { " (labeled)" } else { "" };
+            println!("  {state:<9} {}{badge}{labeled}", item.name);
             for w in item.windows {
                 let b = w.bounds;
                 println!(
@@ -84,7 +104,8 @@ pub fn dump(mtm: MainThreadMarker) {
     }
 }
 
-/// Draws every bar, and the flyout with the most windows, to PNG files.
+/// Draws every bar, also with its number keys, the flyout with the most windows
+/// and the settings window to PNG files.
 pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(dir)?;
     NSApplication::sharedApplication(mtm);
@@ -93,9 +114,8 @@ pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::erro
     let looks = unsafe { [("light", NSAppearanceNameAqua), ("dark", NSAppearanceNameDarkAqua)] };
     for (look, name) in looks {
         let appearance = NSAppearance::appearanceNamed(name).ok_or("no such appearance")?;
-        for (display, items) in &bars {
-            let view = BarView::new(mtm, display.id, &config);
-            view.set_items(items.clone());
+        for (display, buttons) in &bars {
+            let view = bar(mtm, &config, display, buttons);
             // The middle of the bar is where the pointer has buttons around it.
             for (kind, pointer) in [("bar", None), ("magnified", Some(display.bounds.w / 2.0))] {
                 view.settle(pointer);
@@ -103,8 +123,14 @@ pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::erro
                 let file = dir.join(format!("{kind}-{}-{look}.png", view.display()));
                 save(mtm, &view, size, &appearance, &file)?;
             }
+            view.settle(None);
+            view.set_numbers(Some(u16::MAX));
+            let size = (display.bounds.w, view.wanted_height());
+            let file = dir.join(format!("numbers-{}-{look}.png", view.display()));
+            save(mtm, &view, size, &appearance, &file)?;
         }
-        if let Some(item) = bars.iter().flat_map(|b| &b.1).max_by_key(|i| i.windows.len()) {
+        if let Some(item) = bars.iter().flat_map(|b| &b.1.combined).max_by_key(|i| i.windows.len())
+        {
             for (kind, previews) in [("list", false), ("previews", true)] {
                 let view = FlyoutView::new(mtm);
                 let size = view.set_content(item, previews, 1900.0);
@@ -117,8 +143,30 @@ pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::erro
                 )?;
             }
         }
+        save_settings(mtm, &config, &appearance, dir, look)?;
     }
     Ok(())
+}
+
+/// Every page of the settings window. There is no controller in this mode, so
+/// nothing in it can change or save anything.
+fn save_settings(
+    mtm: MainThreadMarker,
+    config: &Config,
+    appearance: &NSAppearance,
+    dir: &Path,
+    look: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = SettingsWindow::new(mtm);
+    let status =
+        Status { starts_at_login: false, may_control_windows: false, may_preview_windows: false };
+    settings.show(config, status);
+    settings.each_page(|page, window| {
+        window.setAppearance(Some(appearance));
+        window.layoutIfNeeded();
+        let page = page.to_lowercase();
+        picture(window, &dir.join(format!("settings-{page}-{look}.png")))
+    })
 }
 
 fn save(
@@ -145,10 +193,17 @@ fn save(
     window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
     view.setFrame(frame);
     window.setContentView(Some(view));
-    // The theme frame draws the window background behind the content.
-    let root = unsafe { view.superview() }.ok_or("no frame view")?;
-    let image = root.bitmapImageRepForCachingDisplayInRect(frame).ok_or("no bitmap")?;
-    root.cacheDisplayInRect_toBitmapImageRep(frame, &image);
+    picture(&window, file)
+}
+
+/// Draws a window with its frame, which also draws the background.
+fn picture(window: &NSWindow, file: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let content = window.contentView().ok_or("no content")?;
+    // SAFETY: the window keeps its frame view, and the result is retained.
+    let root = unsafe { content.superview() }.ok_or("no frame view")?;
+    let bounds = root.bounds();
+    let image = root.bitmapImageRepForCachingDisplayInRect(bounds).ok_or("no bitmap")?;
+    root.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
     // SAFETY: PNG needs no properties.
     let data = unsafe {
         image.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())

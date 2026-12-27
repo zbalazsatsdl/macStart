@@ -8,16 +8,18 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSBackingStoreType, NSButton, NSColorPanel, NSColorSpace,
     NSColorWell, NSColorWellStyle, NSControlStateValueOff, NSControlStateValueOn, NSFont,
-    NSGridCell, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSSlider, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSGridCell, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSLayoutAttribute,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSTabViewController,
+    NSTabViewControllerTabStyle, NSTabViewItem, NSTextField, NSView, NSViewController, NSWindow,
+    NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use super::draw;
 use crate::app;
 use crate::config::{
-    Alignment, Color, Config, DUST_HOURS, GAP, HEIGHT, ICON_MARGIN, MAGNIFICATION, MIN_ICON,
-    PinsOn, QUIET_SECONDS,
+    Alignment, Color, Combine, Config, DUST_HOURS, GAP, HEIGHT, ICON_MARGIN, MAGNIFICATION,
+    MIN_ICON, NumberKeys, PREDEFINED, PinsOn, QUIET_SECONDS, is_pinned,
 };
 
 /// What the window shows that is not in the settings file.
@@ -39,8 +41,12 @@ struct Widgets {
     outline_opacity: (Retained<NSSlider>, Retained<NSTextField>),
     rounding: (Retained<NSSlider>, Retained<NSTextField>),
     alignment: Retained<NSSegmentedControl>,
+    combine: Retained<NSSegmentedControl>,
+    number_keys: Retained<NSSegmentedControl>,
     dust: (Retained<NSSlider>, Retained<NSTextField>),
     quiet: (Retained<NSSlider>, Retained<NSTextField>),
+    /// A box for each of `PREDEFINED`, in its order.
+    predefined: Vec<Retained<NSButton>>,
     pins_everywhere: Retained<NSButton>,
     keep_clear: Retained<NSButton>,
     hide_dock: Retained<NSButton>,
@@ -100,6 +106,16 @@ define_class!(
             }
         }
 
+        /// Not part of `changed:`, since pins have to be resolved again.
+        #[unsafe(method(togglePredefined:))]
+        fn toggle_predefined(&self, sender: Option<&NSButton>) {
+            if let (Some(button), Some(app)) = (sender, app::controller())
+                && let Some((key, _)) = PREDEFINED.get(button.tag() as usize)
+            {
+                app.set_pinned(key, is_on(button));
+            }
+        }
+
         #[unsafe(method(allowControl:))]
         fn allow_control(&self, _sender: Option<&AnyObject>) {
             crate::platform::ax::request_trust();
@@ -140,6 +156,17 @@ impl Widgets {
         c.alignment = match self.alignment.selectedSegment() {
             0 => Alignment::Left,
             _ => Alignment::Center,
+        };
+        c.combine = match self.combine.selectedSegment() {
+            1 => Combine::WhenFull,
+            2 => Combine::Never,
+            _ => Combine::Always,
+        };
+        c.number_keys = match self.number_keys.selectedSegment() {
+            0 => NumberKeys::Off,
+            2 => NumberKeys::Option,
+            3 => NumberKeys::OptionCommand,
+            _ => NumberKeys::ControlOption,
         };
         c.pins_on = match is_on(&self.pins_everywhere) {
             true => PinsOn::AllMonitors,
@@ -191,6 +218,22 @@ impl Widgets {
             Alignment::Left => 0,
             Alignment::Center => 1,
         });
+        self.combine.setSelectedSegment(match c.combine {
+            Combine::Always => 0,
+            Combine::WhenFull => 1,
+            Combine::Never => 2,
+        });
+        self.number_keys.setSelectedSegment(match c.number_keys {
+            NumberKeys::Off => 0,
+            NumberKeys::ControlOption => 1,
+            NumberKeys::Option => 2,
+            NumberKeys::OptionCommand => 3,
+        });
+        let pins = c.pins.as_deref().unwrap_or_default();
+        for (button, (key, _)) in self.predefined.iter().zip(PREDEFINED) {
+            // A disabled box is that of an app that is not installed.
+            set_on(button, button.isEnabled() && is_pinned(pins, key));
+        }
         set_on(&self.pins_everywhere, c.pins_on == PinsOn::AllMonitors);
         set_on(&self.keep_clear, c.keep_windows_clear);
         set_on(&self.hide_dock, c.hide_system_dock);
@@ -235,6 +278,7 @@ fn set_on(button: &NSButton, on: bool) {
 
 pub struct SettingsWindow {
     window: Retained<NSWindow>,
+    pages: Retained<NSTabViewController>,
     /// Controls do not retain their target.
     target: Retained<Target>,
     status: Cell<Option<Status>>,
@@ -264,8 +308,11 @@ impl SettingsWindow {
             transparency: builder.slider((0.0, 100.0)),
             rounding: builder.slider((0.0, 100.0)),
             alignment: builder.segments(&["Left", "Center"]),
+            combine: builder.segments(&["Always", "When full", "Never"]),
+            number_keys: builder.segments(&["Off", "⌃⌥", "⌥", "⌥⌘"]),
             dust: builder.slider((0.0, DUST_HOURS)),
             quiet: builder.slider(QUIET_SECONDS),
+            predefined: builder.predefined(),
             pins_everywhere: builder.checkbox("Show pinned apps on all monitors", sel!(changed:)),
             keep_clear: builder.checkbox("Keep zoomed windows above the bar", sel!(changed:)),
             hide_dock: builder.checkbox("Hide the macOS Dock", sel!(changed:)),
@@ -280,7 +327,18 @@ impl SettingsWindow {
         let reset = builder.button("Reset Appearance", sel!(reset:));
 
         let w = &widgets;
-        let grid = builder.grid(&[
+        let predefined = builder.side_by_side(&w.predefined);
+        let general = builder.grid(&[
+            ("Startup:", &w.login, None),
+            ("Always show:", &predefined, None),
+            ("Pinned apps:", &w.pins_everywhere, None),
+            ("Windows:", &w.keep_clear, None),
+            ("Dock:", &w.hide_dock, None),
+            ("Control other apps' windows:", &w.control, None),
+            ("See window contents:", &w.previews, None),
+        ]);
+        start_group(&general, 5);
+        let appearance = builder.grid(&[
             ("Bar height:", &w.height.0, Some(&w.height.1)),
             ("Gap to screen edges:", &w.gap.0, Some(&w.gap.1)),
             ("Icon size:", &w.icon_size.0, Some(&w.icon_size.1)),
@@ -291,45 +349,40 @@ impl SettingsWindow {
             ("Outline opacity:", &w.outline_opacity.0, Some(&w.outline_opacity.1)),
             ("Corner rounding:", &w.rounding.0, Some(&w.rounding.1)),
             ("Icon position:", &w.alignment, None),
+            ("Combine windows:", &w.combine, None),
             ("", &reset, None),
-            ("Unused icons fade after:", &w.dust.0, Some(&w.dust.1)),
-            ("Done when quiet for:", &w.quiet.0, Some(&w.quiet.1)),
-            ("General:", &w.pins_everywhere, None),
-            ("", &w.keep_clear, None),
-            ("", &w.hide_dock, None),
-            ("", &w.login, None),
-            ("Extras:", &w.jars, None),
-            ("", &w.throwing, None),
-            ("", &w.heat, None),
-            ("", &w.cobwebs, None),
-            ("Control other apps' windows:", &w.control, None),
-            ("See window contents:", &w.previews, None),
         ]);
         // Color wells have no text, so they have no baseline to align.
         for index in [4, 6] {
-            let color_row = grid.rowAtIndex(index);
+            let color_row = appearance.rowAtIndex(index);
             color_row.setRowAlignment(NSGridRowAlignment::None);
             color_row.setYPlacement(NSGridCellPlacement::Center);
         }
-        for first_of_group in [11, 13, 17, 21] {
-            grid.rowAtIndex(first_of_group).setTopPadding(14.0);
-        }
+        let extras = builder.grid(&[
+            ("Number keys:", &w.number_keys, None),
+            ("Unused icons fade after:", &w.dust.0, Some(&w.dust.1)),
+            ("Done when quiet for:", &w.quiet.0, Some(&w.quiet.1)),
+            ("Features:", &w.jars, None),
+            ("", &w.throwing, None),
+            ("", &w.heat, None),
+            ("", &w.cobwebs, None),
+        ]);
+        start_group(&extras, 3);
 
-        const MARGIN: f64 = 24.0;
-        let size = grid.fittingSize();
-        grid.setFrame(NSRect::new(NSPoint::new(MARGIN, MARGIN), size));
-        let frame = NSRect::new(
-            NSPoint::ZERO,
-            NSSize::new(size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN),
+        let pages = pages(
+            mtm,
+            &[
+                ("General", "gearshape", &general),
+                ("Appearance", "paintbrush", &appearance),
+                ("Extras", "sparkles", &extras),
+            ],
         );
-        let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
-        content.addSubview(&grid);
         // SAFETY: the window is owned by a `Retained`, so closing must not
         // release it.
         let window = unsafe {
             let window = NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                frame,
+                NSRect::ZERO,
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 false,
@@ -337,11 +390,11 @@ impl SettingsWindow {
             window.setReleasedWhenClosed(false);
             window
         };
-        window.setTitle(ns_string!("MacStart Settings"));
-        window.setContentView(Some(&content));
+        window.setToolbarStyle(NSWindowToolbarStyle::Preference);
+        window.setContentViewController(Some(&pages));
         window.center();
         _ = target.ivars().set(widgets);
-        Self { window, target, status: Cell::new(None) }
+        Self { window, pages, target, status: Cell::new(None) }
     }
 
     pub fn open(&self) {
@@ -355,6 +408,19 @@ impl SettingsWindow {
 
     pub fn is_open(&self) -> bool {
         self.window.isVisible()
+    }
+
+    /// The window with each of its pages in turn, for drawing them without
+    /// showing them.
+    pub fn each_page<E>(
+        &self,
+        mut f: impl FnMut(&str, &NSWindow) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (i, page) in self.pages.tabViewItems().iter().enumerate() {
+            self.pages.setSelectedTabViewItemIndex(i as isize);
+            f(&page.label().to_string(), &self.window)?;
+        }
+        Ok(())
     }
 
     /// What the window says about the system.
@@ -378,6 +444,48 @@ impl Drop for SettingsWindow {
             NSColorPanel::sharedColorPanel(mtm).close();
         }
     }
+}
+
+/// Leaves some room above a row.
+fn start_group(grid: &NSGridView, row: isize) {
+    grid.rowAtIndex(row).setTopPadding(14.0);
+}
+
+/// One page for each title, symbol and content, to choose from in the toolbar.
+/// They are equally wide, so that only the height changes with the page.
+fn pages(
+    mtm: MainThreadMarker,
+    contents: &[(&str, &str, &NSGridView)],
+) -> Retained<NSTabViewController> {
+    const MARGIN: f64 = 24.0;
+    let widest = contents.iter().map(|(.., grid)| grid.fittingSize().width).fold(0.0, f64::max);
+    let pages = NSTabViewController::new(mtm);
+    pages.setTabStyle(NSTabViewControllerTabStyle::Toolbar);
+    for (title, symbol, grid) in contents {
+        let title = NSString::from_str(title);
+        let size = NSSize::new(widest + 2.0 * MARGIN, grid.fittingSize().height + 2.0 * MARGIN);
+        let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
+        grid.setTranslatesAutoresizingMaskIntoConstraints(false);
+        view.addSubview(grid);
+        // Not to the bottom, as the window takes a moment to get its new height.
+        grid.topAnchor()
+            .constraintEqualToAnchor_constant(&view.topAnchor(), MARGIN)
+            .setActive(true);
+        grid.centerXAnchor().constraintEqualToAnchor(&view.centerXAnchor()).setActive(true);
+        let controller = NSViewController::new(mtm);
+        controller.setView(&view);
+        controller.setPreferredContentSize(size);
+        // The window takes its title from the page.
+        controller.setTitle(Some(&title));
+        let item = NSTabViewItem::tabViewItemWithViewController(&controller);
+        item.setLabel(&title);
+        let symbol = NSString::from_str(symbol);
+        let image =
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol, Some(&title));
+        item.setImage(image.as_deref());
+        pages.addTabViewItem(&item);
+    }
+    pages
 }
 
 struct Builder<'a> {
@@ -447,6 +555,27 @@ impl Builder<'_> {
                 self.mtm,
             )
         }
+    }
+
+    fn predefined(&self) -> Vec<Retained<NSButton>> {
+        let boxes = PREDEFINED.iter().enumerate().map(|(i, &(key, fallback))| {
+            let installed = app::resolve_pins(&[key.to_owned()]).pop();
+            let name = installed.as_ref().map_or(fallback, |pin| &pin.name);
+            let button = self.checkbox(name, sel!(togglePredefined:));
+            button.setTag(i as isize);
+            button.setEnabled(installed.is_some());
+            button
+        });
+        boxes.collect()
+    }
+
+    /// Puts checkboxes in one row, with their text on one line.
+    fn side_by_side(&self, boxes: &[Retained<NSButton>]) -> Retained<NSStackView> {
+        let views: Vec<&NSView> = boxes.iter().map(|b| -> &NSView { b }).collect();
+        let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(&views), self.mtm);
+        stack.setAlignment(NSLayoutAttribute::FirstBaseline);
+        stack.setSpacing(16.0);
+        stack
     }
 
     fn button(&self, title: &str, action: Sel) -> Retained<NSButton> {

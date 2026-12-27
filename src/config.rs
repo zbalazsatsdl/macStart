@@ -23,6 +23,28 @@ pub enum PinsOn {
     PrimaryMonitor,
 }
 
+/// Whether the windows of an app share one button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Combine {
+    #[default]
+    Always,
+    /// Each window has a labeled button, unless a bar has no room for that.
+    WhenFull,
+    Never,
+}
+
+/// The modifiers that, with a digit, act on a button of the bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NumberKeys {
+    Off,
+    #[default]
+    ControlOption,
+    Option,
+    OptionCommand,
+}
+
 /// An sRGB color, written as `#rrggbb`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -69,6 +91,24 @@ pub const MIN_ICON: f64 = 16.0;
 /// The bar is at least this much higher than its icons.
 pub const ICON_MARGIN: f64 = 12.0;
 
+/// Apps that the settings offer to always show: the bundle identifier of each,
+/// and what to call it if it is not installed.
+pub const PREDEFINED: [(&str, &str); 2] =
+    [("com.apple.systempreferences", "System Settings"), ("com.apple.Photos", "Photos")];
+
+pub fn is_pinned(pins: &[String], key: &str) -> bool {
+    pins.iter().any(|k| k == key)
+}
+
+/// Pins an app after the others, or unpins it. An app is never pinned twice.
+pub fn set_pinned(pins: &mut Vec<String>, key: &str, pinned: bool) {
+    if !pinned {
+        pins.retain(|k| k != key);
+    } else if !is_pinned(pins, key) {
+        pins.push(key.to_owned());
+    }
+}
+
 /// The Dock preferences in force before MacStart hid the Dock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DockBackup {
@@ -81,6 +121,8 @@ pub struct DockBackup {
 pub struct Config {
     pub alignment: Alignment,
     pub pins_on: PinsOn,
+    pub combine: Combine,
+    pub number_keys: NumberKeys,
     /// Bar height in points.
     pub height: f64,
     /// Between the bar and the edges of the screen, in points.
@@ -135,6 +177,8 @@ impl Default for Config {
         Self {
             alignment: Alignment::Center,
             pins_on: PinsOn::AllMonitors,
+            combine: Combine::Always,
+            number_keys: NumberKeys::ControlOption,
             height: 48.0,
             gap: 6.0,
             icon_size: 28.0,
@@ -229,6 +273,7 @@ impl Config {
     pub fn reset_appearance(&mut self) {
         let default = Self::default();
         self.alignment = default.alignment;
+        self.combine = default.combine;
         self.height = default.height;
         self.gap = default.gap;
         self.icon_size = default.icon_size;
@@ -268,6 +313,8 @@ mod tests {
             pins: Some(vec!["com.apple.finder".into()]),
             dock_backup: Some(DockBackup { autohide: Some(false), autohide_delay: None }),
             alignment: Alignment::Left,
+            combine: Combine::WhenFull,
+            number_keys: NumberKeys::OptionCommand,
             color: Some(Color { r: 0x1e, g: 0x90, b: 0xff }),
             outline_color: Some(Color { r: 0xff, g: 0, b: 0 }),
             outline_opacity: 50.0,
@@ -307,6 +354,36 @@ mod tests {
         assert_eq!(config.magnification, 1.0);
         assert_eq!(config.pins_on, PinsOn::PrimaryMonitor);
         assert!(config.keep_windows_clear);
+        assert_eq!(config.combine, Combine::Always, "as before there was a choice");
+        assert_eq!(config.number_keys, NumberKeys::ControlOption);
+    }
+
+    #[test]
+    fn combining_is_written_in_kebab_case() {
+        for (text, combine) in [
+            ("always", Combine::Always),
+            ("when-full", Combine::WhenFull),
+            ("never", Combine::Never),
+        ] {
+            let config: Config = toml::from_str(&format!("combine = \"{text}\"")).unwrap();
+            assert_eq!(config.combine, combine);
+            assert!(toml::to_string(&config).unwrap().contains(&format!("combine = \"{text}\"")));
+        }
+    }
+
+    #[test]
+    fn number_keys_are_written_in_kebab_case() {
+        for (text, keys) in [
+            ("off", NumberKeys::Off),
+            ("control-option", NumberKeys::ControlOption),
+            ("option", NumberKeys::Option),
+            ("option-command", NumberKeys::OptionCommand),
+        ] {
+            let config: Config = toml::from_str(&format!("number_keys = \"{text}\"")).unwrap();
+            assert_eq!(config.number_keys, keys);
+            let written = toml::to_string(&config).unwrap();
+            assert!(written.contains(&format!("number_keys = \"{text}\"")));
+        }
     }
 
     #[test]
@@ -330,6 +407,8 @@ mod tests {
         c.scale_to_height(48.0);
         assert_eq!(c.icon_size, 28.0);
         (c.transparency, c.alignment) = (400.0, Alignment::Left);
+        c.combine = Combine::Never;
+        c.number_keys = NumberKeys::Off;
         c.corner_rounding = -5.0;
         (c.outline_color, c.outline_opacity) = (Some(Color { r: 0, g: 255, b: 0 }), 101.0);
         c.gap = 1000.0;
@@ -343,9 +422,31 @@ mod tests {
         c.reset_appearance();
         assert_eq!((c.transparency, c.alignment), (80.0, Alignment::Center));
         assert_eq!((c.corner_rounding, c.color), (70.0, None));
+        assert_eq!(c.combine, Combine::Always);
         assert_eq!((c.outline_opacity, c.outline_color), (35.0, None));
         assert_eq!(c.gap, 6.0);
         assert!(c.hide_system_dock && c.pins.is_some());
+        assert_eq!(c.number_keys, NumberKeys::Off, "not part of the appearance");
+    }
+
+    #[test]
+    fn pinning_adds_an_app_once_and_after_the_others() {
+        let mut pins = vec!["a".to_owned(), "b".to_owned()];
+        assert!(!is_pinned(&pins, "c"));
+        set_pinned(&mut pins, "c", true);
+        set_pinned(&mut pins, "c", true);
+        set_pinned(&mut pins, "a", true);
+        assert!(is_pinned(&pins, "c"));
+        assert_eq!(pins, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn unpinning_keeps_the_order_of_the_others() {
+        let mut pins = ["a", "b", "c", "b"].map(str::to_owned).to_vec();
+        set_pinned(&mut pins, "b", false);
+        set_pinned(&mut pins, "d", false);
+        assert!(!is_pinned(&pins, "b"));
+        assert_eq!(pins, ["a", "c"]);
     }
 
     #[test]

@@ -95,6 +95,8 @@ pub struct Snapshot {
     pub frontmost: Option<Pid>,
     /// The frontmost window of the frontmost app.
     pub focused: Option<WindowId>,
+    /// The windows above, those in front first.
+    pub front_to_back: Vec<WindowId>,
     /// Unread counts and the like, by application path.
     pub badges: HashMap<String, String>,
     pub ax_trusted: bool,

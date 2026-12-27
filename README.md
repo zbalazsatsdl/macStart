@@ -1,6 +1,6 @@
 # MacStart
 
-A Windows 11 style taskbar for macOS 27, written in Rust, with the glass and the magnification of the Dock. It replaces the Dock with one bar **per monitor**, and each bar shows the apps that have a window **on that monitor**.
+A Windows 11 style taskbar for macOS 27, written in Rust, with the glass and the magnification of the Dock. It replaces the Dock with one bar **per monitor**, and each bar shows the apps that have a window **on that monitor**. The windows of an app share one button, or each gets one with its title.
 
 ## Build and run
 
@@ -21,7 +21,7 @@ While Accessibility is missing, a warning sign shows in the bar. Click it to ope
 
 | Permission | Needed for | Without it |
 |---|---|---|
-| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; window jars; going back to earlier layouts | clicks act on whole apps, and which apps are minimized is a guess |
+| Accessibility | raising, minimizing and closing single windows; window titles; telling which windows are minimized; badges; keeping zoomed windows above the bar; opening Spotlight; moving windows to other monitors; window jars; going back to earlier layouts; showing the numbers while the modifiers of the number keys are held | clicks act on whole apps, and which apps are minimized is a guess; the number keys work, but no numbers show |
 | Automation of Finder (optional) | emptying the Trash | empty it in Finder |
 | Folders such as Downloads (optional) | listing what is new in them | they still open in Finder |
 | Screen Recording (optional) | live previews in the flyout; telling when a window is done; pinning pieces of windows | a list of windows |
@@ -35,14 +35,15 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 | Click the MacStart button, the one with the Apple logo | opens Spotlight, by pressing its keyboard shortcut |
 | Click an app with one window here | raises it, or minimizes it if it is already in front |
 | Click an app with several windows here | shows them to choose from |
+| Click the labeled button of a window | raises it, or minimizes it if it is already in front; a minimized one is restored |
 | Click a minimized app, after the separator | restores its window, or shows them to choose from if there are several |
 | Click an app with no window here | opens it, or brings it forward if it is running |
 | Point at an app | magnifies it, like the Dock, and shows its windows; each can be closed from there |
 | Click a folder | lists the 20 things that were added to it last |
 | Click the Trash | opens it in Finder; right-click to empty it |
 | Drop files on a folder or the Trash | moves them there; onto another volume they are copied, as in Finder |
-| Drag a pinned app | reorders the pins |
-| Drag an app to another monitor | moves its windows there |
+| Drag a pinned app | reorders the pins; several buttons of one app move together |
+| Drag an app to another monitor | moves its windows there; a labeled button takes only its own window |
 | Throw an app at another monitor | the same, without going all the way |
 | Click a jar | brings its windows back to where they were, or puts them away again |
 | Drag an app onto a jar | puts its windows from this monitor in the jar |
@@ -51,6 +52,8 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 | Right-click an app, or a window above it | everything below for its windows, and pin or unpin, hide, close, quit |
 | Right-click an empty part of the bar, or the MacStart button | put windows in a jar, swap monitors, quit unused apps, add folders, show the Trash, MacStart settings, quit |
 | Click the right end of the bar | shows the desktop |
+| Hold ⌃⌥ | numbers the apps on the bar you are working on |
+| ⌃⌥ with 1 to 9, or 0 for the tenth | like a click on that button; goes through several windows one by one |
 
 - The bar has the rounded corners of the Dock, but spans the whole monitor. A colored line marks the active app.
 - Minimized windows have their own icons after a separator, one for each app. They are smaller and paler, with an orange minus sign. A pinned app keeps its usual place as well.
@@ -58,8 +61,30 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 - An app that runs without any window (often Finder) has no monitor, so it appears on the primary one.
 - An icon bounces while its app is starting.
 - Pinned apps, folders and the Trash appear on every bar. This can be limited to the primary monitor. The MacStart button is always on every bar.
+- **Always show** in the settings pins System Settings or Photos. Their icons have a fixed place just left of the folders and the Trash, also while the apps run. The box is also checked if you pinned the app yourself, and unchecking it unpins the app.
 - The first folders are those in the Dock, or Downloads if there are none. Right-click one to remove it or to add another.
 - The bar does not cover full-screen apps.
+
+### Labels
+
+Set **Combine windows** to **Never** to give every window a button of its own with its title next to the icon, or to **When full** to do so on each bar that has room for it. Bars without that room show combined icons instead.
+
+- The buttons of one app stay together where its single button would be, oldest window first. Minimized windows keep their own section.
+- Labeled buttons share the room, each up to 110 pt for its text, and shrink together. With **Never** they end up as plain icons before any button is left out.
+- A bar that shows labels does not magnify.
+- Badges, the glow of busy apps, cobwebs and the bouncing of starting apps show only on the first button of their app. The eye and the check mark go on the button of their window.
+- Apps without a window on the monitor, folders, the Trash and jars stay icons.
+
+### Number keys
+
+Like Win+1 to Win+9. Hold ⌃⌥ for a moment, and small numbers appear on the apps of one bar: the one on the monitor of the focused window, or else the one with the pointer. Press a digit with ⌃⌥ to act on that button. You need not wait for the numbers.
+
+- Apps are numbered in the order of their buttons, up to ten, with 0 for the tenth. Minimized ones count, and with labels each window has its own number. The MacStart button, jars, folders and the Trash have none.
+- The digit opens an app without a window, raises a single window, or minimizes it if it is in front.
+- With several windows behind one button, the first press raises the one that was in front last, and each further press goes on to the next.
+- The keys are those of the digit row, on every keyboard layout. While MacStart has them, the app in front does not get them. If another app already has one, that number does nothing and is not shown.
+- **Number keys** in the settings changes ⌃⌥ to ⌥ or ⌥⌘, or turns them off. With ⌥ alone you can no longer type the characters that it makes from digits. Some versions of macOS refuse shortcuts with ⌥ alone; then no numbers show.
+- While VoiceOver is on, ⌃⌥ belongs to it, and MacStart leaves those keys alone.
 
 ### Moving windows between monitors
 
@@ -109,20 +134,23 @@ dist/MacStart.app/Contents/MacOS/macstart --restore-dock
 
 ## Settings
 
-Right-click an app or an empty part of the bar and choose **MacStart Settings…**, or open MacStart again while it is running. Changes apply at once.
+Right-click an app or an empty part of the bar and choose **MacStart Settings…**, or open MacStart again while it is running. The window has three pages: **General**, **Appearance** and **Extras**. Changes apply at once.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | Bar height | 48 pt | 32 to 96; icons scale with it |
 | Gap to screen edges | 6 pt | below the bar and at its ends; 0 to 24 |
 | Icon size | 28 pt | at most 12 pt less than the height |
-| Magnification | 1.8× | how much icons grow under the pointer; 1 turns it off |
+| Magnification | 1.8× | how much icons grow under the pointer; 1 turns it off; bars that show labels do not magnify |
 | Background color | Automatic | follows the light or dark appearance, or a color of your own; lower the transparency to make it stronger |
 | Background transparency | 80% | 0% is solid, 100% leaves only the outline |
 | Outline color | Automatic | a light and a dark line that show on any background, or one line in a color of your own |
 | Outline opacity | 35% | 0% hides the outline, 100% is solid |
 | Corner rounding | 70% | 0% is square, 100% makes the ends half circles |
 | Icon position | Center | or against the left edge |
+| Combine windows | Always | one button per app; **When full** and **Never** label each window |
+| Always show | only what is pinned | a box each for System Settings and Photos; a checked app is pinned next to the folders, so it shows without running |
+| Number keys | ⌃⌥ | the modifiers that act on a button with a digit; or ⌥, ⌥⌘ or off |
 | Unused icons fade after | 4 h | they start to fade after a quarter of that; 0 is never |
 | Done when quiet for | 10 s | how long a watched window must not change; 3 to 60 |
 | Window jars | on | turning it off hides the jars but keeps them; their windows show as minimized |
@@ -141,18 +169,19 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `platform/window_server.rs`, `platform/ax.rs` | The window list, Spaces and Accessibility. |
 | `platform/dock.rs`, `platform/files.rs`, `platform/thumbnails.rs` | The macOS Dock, folders and the Trash, and pictures of windows. |
 | `platform/cpu.rs` | How much processor time each process has used. |
-| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
+| `platform/hotkeys.rs` | Shortcuts that work in every app, through Carbon's hot keys. They need no permission. |
+| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs`, `numbers.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
 | `ui/` | The bar, flyout, menus and settings window, made with AppKit. |
 | `app.rs` | The controller that ties them together. |
 
-The window server tells MacStart when windows change, so it does nothing while nothing happens. It also looks at everything every 5 seconds, just to be safe. If those announcements are not available, it looks twice a second instead. Window titles are read again when the pointer comes to a bar, because nobody announces them. The bar is made of layers that the window server puts together, and icons are drawn once per size. The settings window, the flyout and the other panels only take memory while they are in use.
+The window server tells MacStart when windows change, so it does nothing while nothing happens. It also looks at everything every 5 seconds, just to be safe. If those announcements are not available, it looks twice a second instead. The window server does not announce new titles. They are read again when the pointer comes to a bar, and while windows can have labels every app is asked to announce its own through Accessibility; those that cannot are asked every 5 seconds. The bar is made of layers that the window server puts together, and icons are drawn once per size. The settings window, the flyout and the other panels only take memory while they are in use.
 
 A few functions are private to Apple: `_AXUIElementGetWindow`, `CGSCopySpacesForWindows`, `CGSCopyManagedDisplaySpaces` (with `CGSMainConnectionID`), `SLSRegisterConnectionNotifyProc` and `SLSRequestNotificationsForWindows` (with `SLSMainConnectionID`), `responsibility_get_pid_responsible_for_pid`, and `CoreDockSendNotification`. They are looked up at run time, and MacStart does without them if they disappear. They rule out the App Store.
 
 ```sh
 cargo test
 target/debug/macstart --dump          # what each bar would show, as text
-target/debug/macstart --render DIR    # the bars as PNG files
+target/debug/macstart --render DIR    # the bars and the settings window as PNG files
 ```
 
 `MACSTART_CONFIG=/some/file.toml` uses another settings file. The app's icon is `resources/icon.svg`; run `scripts/icon.sh` after changing it.

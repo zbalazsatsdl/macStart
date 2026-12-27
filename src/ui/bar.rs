@@ -12,9 +12,9 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 };
 use objc2_app_kit::{
-    NSColor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventPhase, NSFont, NSGlassEffectView,
-    NSPanel, NSPasteboardTypeFileURL, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWorkspace,
+    NSColor, NSColorSpace, NSDragOperation, NSDraggingInfo, NSEvent, NSEventPhase, NSFont,
+    NSGlassEffectView, NSPanel, NSPasteboardTypeFileURL, NSTextAlignment, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSURL};
 use objc2_quartz_core::CALayer;
@@ -26,9 +26,10 @@ use crate::app::{self, MenuFor};
 use crate::config::Config;
 use crate::geometry::Rect;
 use crate::layout::{
-    Item, Kind, Magnifier, PADDING, button_frames, drop_index, slice_frames, splits,
+    Buttons, Item, Kind, LABEL_GAP, Magnifier, PADDING, Row, SPACING, drop_index, move_pin,
+    numbered, pin_order, slice_frames, splits, text_room,
 };
-use crate::model::DisplayId;
+use crate::model::{DisplayId, Window};
 use crate::places::{self, Fate};
 use crate::platform::files;
 
@@ -151,7 +152,23 @@ struct ButtonLayers {
     cobweb: Layer,
     disc: Layer,
     line: Layer,
+    label: Layer,
+    /// The label as it was last drawn, so that it is only drawn when it changes.
+    text: RefCell<Option<(Label, Picture)>>,
     badge: Layer,
+    /// The number key of the button.
+    number: Layer,
+}
+
+/// Everything that decides how a label looks.
+#[derive(PartialEq)]
+struct Label {
+    text: String,
+    width: f64,
+    font_size: f64,
+    density: f64,
+    /// Red, green, blue and alpha.
+    color: [f64; 4],
 }
 
 impl ButtonLayers {
@@ -164,7 +181,10 @@ impl ButtonLayers {
             cobweb: Layer::on(root),
             disc: Layer::on(root),
             line: Layer::on(root),
+            label: Layer::on(root),
+            text: RefCell::default(),
             badge: Layer::on(root),
+            number: Layer::on(root),
         }
     }
 
@@ -177,7 +197,9 @@ impl ButtonLayers {
             &self.cobweb,
             &self.disc,
             &self.line,
+            &self.label,
             &self.badge,
+            &self.number,
         ] {
             layer.order(z);
         }
@@ -241,6 +263,9 @@ pub struct Ivars {
     config: RefCell<Config>,
     /// Lies behind this view, and follows the shelf.
     glass: OnceCell<Retained<NSGlassEffectView>>,
+    /// What the bar can show.
+    buttons: RefCell<Buttons>,
+    /// The ones that it shows.
     items: RefCell<Vec<Item>>,
     hover: Cell<Option<Hit>>,
     /// Where the pointer is, or was when it left.
@@ -264,6 +289,8 @@ pub struct Ivars {
     scrolled: Cell<f64>,
     levels: RefCell<HashMap<String, Levels>>,
     animating: Cell<bool>,
+    /// While the number keys show: the digits that work, as bits.
+    numbers: Cell<Option<u16>>,
 }
 
 const DRAG_THRESHOLD: f64 = 6.0;
@@ -301,6 +328,14 @@ define_class!(
         #[unsafe(method(updateLayer))]
         fn update_layer(&self) {
             self.update();
+        }
+
+        /// Another width may have room for other buttons.
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: the method of the superclass with the same signature.
+            unsafe { msg_send![super(self), setFrameSize: size] }
+            self.arrange();
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -405,6 +440,7 @@ impl BarView {
             display,
             config: RefCell::new(config.clone()),
             glass: OnceCell::new(),
+            buttons: RefCell::default(),
             items: RefCell::default(),
             hover: Cell::new(None),
             pointer: Cell::new(0.0),
@@ -421,6 +457,7 @@ impl BarView {
             scrolled: Cell::new(0.0),
             levels: RefCell::default(),
             animating: Cell::new(false),
+            numbers: Cell::new(None),
         });
         // SAFETY: NSView's designated initializer.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -526,25 +563,93 @@ impl BarView {
         // The sizes may be others now.
         icons::clear();
         self.ivars().config.replace(config.clone());
+        self.arrange();
         self.refresh();
     }
 
-    pub fn set_items(&self, items: Vec<Item>) {
+    pub fn set_items(&self, buttons: Buttons) {
+        self.ivars().buttons.replace(buttons);
+        self.arrange();
+    }
+
+    /// The buttons that the bar shows.
+    pub fn items(&self) -> Vec<Item> {
+        self.ivars().items.borrow().clone()
+    }
+
+    /// The button of a number key, counting from 0 for "1".
+    pub fn numbered(&self, place: usize) -> Option<Item> {
+        let room = self.resting_frames().len();
+        let items = self.ivars().items.borrow();
+        numbered(&items, room).get(place).map(|i| items[*i].clone())
+    }
+
+    /// Shows the digits of the number keys that work, or none. They do not move
+    /// anything.
+    pub fn set_numbers(&self, numbers: Option<u16>) {
+        if self.ivars().numbers.replace(numbers) != numbers {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// The digit to show on the button at `index`.
+    fn digit_of(&self, index: usize) -> Option<usize> {
+        let working = self.ivars().numbers.get().filter(|_| !self.is_dragging())?;
+        let room = self.resting_frames().len();
+        let place =
+            numbered(&self.ivars().items.borrow(), room).iter().position(|i| *i == index)?;
+        (working & (1 << place) != 0).then_some((place + 1) % 10)
+    }
+
+    /// Whether any button has its label next to it right now. The bar does not
+    /// magnify then.
+    pub fn shows_labels(&self) -> bool {
+        let compact = self.compact_width();
+        let frames = self.resting_frames();
+        let items = self.ivars().items.borrow();
+        items
+            .iter()
+            .zip(frames)
+            .any(|(i, f)| i.label.is_some() && text_room(f.w, compact).is_some())
+    }
+
+    /// How much icons grow under the pointer on this bar. 1 is not at all.
+    fn magnification(&self) -> f64 {
+        let scale = self.ivars().config.borrow().magnification;
+        if scale > 1.0 && self.shows_labels() { 1.0 } else { scale }
+    }
+
+    /// Shows the buttons that there is room for.
+    fn arrange(&self) {
         let v = self.ivars();
+        // A drag keeps its buttons until it ends.
+        if v.drag.borrow().is_some() {
+            return;
+        }
+        let combine = v.config.borrow().combine;
+        let row = self.row();
+        let items = v.buttons.borrow().choose(combine, &row).to_vec();
         if *v.items.borrow() == items {
             return;
         }
         // A press or drag refers to buttons by position.
         let moved = !v.items.borrow().iter().map(|i| &i.id).eq(items.iter().map(|i| &i.id));
-        if moved && v.drag.borrow().is_none() {
+        if moved {
             v.pressed.set(None);
         }
         v.levels.borrow_mut().retain(|id, _| items.iter().any(|i| i.id == *id));
-        let was_done = |id: &str| v.items.borrow().iter().any(|i| i.id == id && i.done);
+        // Combining and splitting give a window another button.
+        let was_done = |item: &Item| {
+            let same = |old: &Item| {
+                let shares = |w: &Window| old.windows.iter().any(|o| o.id == w.id);
+                old.id == item.id || item.windows.iter().any(shares)
+            };
+            v.items.borrow().iter().any(|i| i.done && same(i))
+        };
         let mut jumps = v.jumps.borrow_mut();
         jumps.retain(|id, j| items.iter().any(|i| i.id == *id && (i.done || j.launch)));
         for item in &items {
-            if item.done && !was_done(&item.id) {
+            if item.done && !was_done(item) {
                 jumps.insert(item.id.clone(), Jump::new(false));
             } else if item.launching {
                 jumps.entry(item.id.clone()).or_insert_with(|| Jump::new(true));
@@ -572,7 +677,12 @@ impl BarView {
         let v = self.ivars();
         let items = v.items.borrow();
         let i = items.iter().position(|i| i.id == id)?;
-        let frame = self.magnifier().settled(&self.resting_frames(), i)?;
+        let resting = self.resting_frames();
+        let frame = if self.shows_labels() {
+            *resting.get(i)?
+        } else {
+            self.magnifier().settled(&resting, i)?
+        };
         Some((
             items[i].clone(),
             Rect { y: 0.0, h: v.config.borrow().height + self.gap() + self.overhang(), ..frame },
@@ -583,6 +693,7 @@ impl BarView {
         let v = self.ivars();
         v.pictures.borrow_mut().retain(|id, _| slices.iter().any(|s| s.id == *id));
         if v.slices.replace(slices) != *v.slices.borrow() {
+            self.arrange();
             self.refresh();
         }
     }
@@ -604,8 +715,6 @@ impl BarView {
     }
 
     fn slice_frames(&self) -> Vec<(SliceView, Rect)> {
-        /// Between a slice and the edges of the shelf.
-        const MARGIN: f64 = 5.0;
         let v = self.ivars();
         let slices = v.slices.borrow();
         if slices.is_empty() {
@@ -613,16 +722,28 @@ impl BarView {
         }
         let shelf = self.shelf();
         let icons = self.resting_frames();
-        let scale = v.config.borrow().magnification;
+        let scale = self.magnification();
         let left = icons.last().map_or(shelf.x + PADDING, |last| {
             last.right() + Magnifier::new(scale, shelf.w).overflow(last.w) + PADDING
         });
-        // Clear of the rounded corner.
-        let right = shelf.right() - PADDING.max(corner_radius(&v.config.borrow()) * 0.5) - 4.0;
+        let right = shelf.right() - end_margin(&v.config.borrow());
         let sizes: Vec<(f64, f64)> = slices.iter().map(|s| s.size).collect();
-        let frames = slice_frames(&sizes, left, right, shelf.h - 2.0 * MARGIN);
-        let top = shelf.y + MARGIN;
+        let frames = slice_frames(&sizes, left, right, shelf.h - 2.0 * SLICE_MARGIN);
+        let top = shelf.y + SLICE_MARGIN;
         slices.iter().copied().zip(frames.into_iter().map(|f| Rect { y: f.y + top, ..f })).collect()
+    }
+
+    /// What labeled buttons leave free for the slices: their full size, but at
+    /// most a third of the bar.
+    fn slice_room(&self) -> f64 {
+        let v = self.ivars();
+        let sizes: Vec<(f64, f64)> = v.slices.borrow().iter().map(|s| s.size).collect();
+        let config = v.config.borrow();
+        let height = config.height - 2.0 * SLICE_MARGIN;
+        let full = slice_frames(&sizes, 0.0, f64::from(u16::MAX), height);
+        let Some((first, last)) = full.first().zip(full.last()) else { return 0.0 };
+        let shelf = self.bounds().size.width - 2.0 * config.gap;
+        (last.right() - first.x).min(shelf / 3.0) + end_margin(&config)
     }
 
     /// Marks the bar as the place where a carried icon would land.
@@ -670,15 +791,14 @@ impl BarView {
     /// How far magnified icons and their badges rise above the glass.
     fn overhang(&self) -> f64 {
         let v = self.ivars();
-        if v.config.borrow().magnification <= 1.0 {
+        let scale = self.magnification();
+        if scale <= 1.0 {
             return 0.0;
         }
-        let icon = icon_frame(
-            Rect::new(0.0, 0.0, 999.0, v.config.borrow().height),
-            v.config.borrow().icon_size,
-            v.config.borrow().magnification,
-        );
-        (BADGE_RISE * v.config.borrow().magnification - icon.y).max(0.0).ceil()
+        let config = v.config.borrow();
+        let button = Rect::new(0.0, 0.0, 999.0, config.height);
+        let icon = icon_frame(button, config.icon_size, scale);
+        (BADGE_RISE * scale - icon.y).max(0.0).ceil()
     }
 
     /// The gap below the shelf belongs to the panel, so that buttons also react
@@ -688,7 +808,7 @@ impl BarView {
     }
 
     fn magnifier(&self) -> Magnifier {
-        let scale = self.ivars().config.borrow().magnification;
+        let scale = self.magnification();
         let mut magnifier = Magnifier::new(scale, self.bounds().size.width - 2.0 * self.gap());
         magnifier.limits.0 += self.gap();
         magnifier.limits.1 += self.gap();
@@ -698,31 +818,40 @@ impl BarView {
         magnifier
     }
 
-    fn resting_frames(&self) -> Vec<Rect> {
-        /// Between two icons.
-        const SPACING: f64 = 16.0;
+    /// The width of a button that only has an icon.
+    fn compact_width(&self) -> f64 {
+        self.ivars().config.borrow().icon_size + SPACING
+    }
+
+    /// What the buttons have to fit into.
+    fn row(&self) -> Row {
+        let compact = self.compact_width();
+        let reserve = self.slice_room();
         let config = self.ivars().config.borrow();
-        let items = self.ivars().items.borrow();
-        let max_width = self.bounds().size.width - 2.0 * self.gap();
-        let button = config.icon_size + SPACING;
-        button_frames(
-            items.len(),
-            &splits(&items),
-            button,
-            max_width,
-            config.height,
-            config.alignment,
-        )
-        .into_iter()
-        .map(|f| Rect { x: f.x + self.gap(), y: self.shelf_top(), ..f })
-        .collect()
+        let max_width = self.bounds().size.width - 2.0 * config.gap;
+        Row { compact, max_width, reserve, height: config.height, alignment: config.alignment }
+    }
+
+    fn resting_frames(&self) -> Vec<Rect> {
+        let row = self.row();
+        let frames = row.frames(&self.ivars().items.borrow());
+        let gap = self.gap();
+        frames.into_iter().map(|f| Rect { x: f.x + gap, y: self.shelf_top(), ..f }).collect()
+    }
+
+    /// The icon of a button, which sits at its left end if a label follows.
+    fn icon_in(&self, item: &Item, button: Rect, scale: f64) -> Rect {
+        let compact = self.compact_width();
+        let labeled = item.label.is_some() && text_room(button.w, compact).is_some();
+        let button = if labeled { Rect { w: compact, ..button } } else { button };
+        icon_frame(button, self.ivars().config.borrow().icon_size, scale)
     }
 
     /// The buttons as they look right now.
     fn frames(&self) -> Vec<Rect> {
         let v = self.ivars();
         let frames = self.resting_frames();
-        if v.zoom.get() > 0.0 {
+        if v.zoom.get() > 0.0 && !self.shows_labels() {
             self.magnifier().apply(&frames, v.pointer.get(), v.zoom.get())
         } else {
             frames
@@ -737,7 +866,7 @@ impl BarView {
         if p.y < shelf.y {
             let i = button?;
             let scale = frames[i].w / self.resting_frames()[i].w;
-            let icon = icon_frame(frames[i], self.ivars().config.borrow().icon_size, scale);
+            let icon = self.icon_in(self.ivars().items.borrow().get(i)?, frames[i], scale);
             return icon.contains(p.x, p.y).then_some(Hit::Button(i));
         }
         if p.x >= shelf.right() - PADDING {
@@ -876,9 +1005,7 @@ impl BarView {
             let center = x - drag.grab + frame.w / 2.0;
             let to = drop_index(&frames, &v.items.borrow(), drag.from, center);
             if to != drag.from {
-                let mut items = v.items.borrow_mut();
-                let item = items.remove(drag.from);
-                items.insert(to, item);
+                move_pin(&mut v.items.borrow_mut(), drag.from, to);
                 drag.from = to;
                 v.pressed.set(Some((Hit::Button(to), start)));
             }
@@ -920,8 +1047,7 @@ impl BarView {
             }
         }
         if dragged {
-            let order =
-                v.items.borrow().iter().filter(|i| i.movable()).map(|i| i.key.clone()).collect();
+            let order = pin_order(&v.items.borrow());
             app.reorder_pins(order);
             self.point_at(Some(p));
             self.animate();
@@ -965,7 +1091,7 @@ impl BarView {
             }
         };
         let pointed_at = matches!(v.hover.get(), Some(Hit::Button(_) | Hit::Separator));
-        let magnify = v.config.borrow().magnification > 1.0 && pointed_at && !self.is_dragging();
+        let magnify = self.magnification() > 1.0 && pointed_at && !self.is_dragging();
         let mut zoom = v.zoom.get();
         step(&mut zoom, if magnify { 1.0 } else { 0.0 });
         v.zoom.set(zoom);
@@ -1159,11 +1285,12 @@ impl BarView {
         density: f64,
     ) {
         let v = self.ivars();
+        let magnification = self.magnification();
         let config = v.config.borrow();
         let level = v.levels.borrow().get(&item.id).copied().unwrap_or_default();
         let plate = frame.inset(2.0, 4.0);
         // The plate would look odd behind an icon that has outgrown it.
-        let fade = 1.0 - (scale - 1.0) / (config.magnification - 1.0).max(0.01);
+        let fade = 1.0 - (scale - 1.0) / (magnification - 1.0).max(0.01);
         let strength = (0.07 * level.hover + 0.10 * level.active) * fade.clamp(0.0, 1.0);
         if strength > 0.0 {
             let label = ink(&config);
@@ -1183,8 +1310,8 @@ impl BarView {
         let pressed = v.pressed.get().map(|p| p.0) == Some(Hit::Button(index));
         // One set of bitmaps for icons at rest, and a larger one for all that move.
         let moving = scale > 1.0 || pressed;
-        let largest = if moving { config.magnification } else { 1.0 };
-        let mut icon = icon_frame(frame, config.icon_size, scale);
+        let largest = if moving { magnification } else { 1.0 };
+        let mut icon = self.icon_in(item, frame, scale);
         icon.y -= self.jump(&item.id);
         if item.minimized {
             icon = smaller(icon, MINIMIZED_SIZE);
@@ -1230,7 +1357,8 @@ impl BarView {
             layers.glow.hide();
         }
         // They come when the icon has nearly faded, and go like the dust.
-        let webs = if config.cobwebs { ((dust - 0.7) / 0.3).clamp(0.0, 1.0) } else { 0.0 };
+        let webs =
+            if config.cobwebs && !item.extra { ((dust - 0.7) / 0.3).clamp(0.0, 1.0) } else { 0.0 };
         if webs > 0.0 {
             let (x, y) = (icon.x + icon.w * 0.09, icon.y + icon.h * 0.09);
             let web = Rect::new(x, y, icon.w * 0.62, icon.h * 0.62);
@@ -1274,6 +1402,23 @@ impl BarView {
             layers.line.hide();
         }
 
+        let room = text_room(frame.w, self.compact_width());
+        if let (Some(text), Some(width)) = (&item.label, room) {
+            // Level with the icon at rest, also while that jumps.
+            let rest = self.icon_in(item, frame, 1.0);
+            let x = rest.right() + LABEL_GAP;
+            let paler = if item.minimized && !item.done {
+                MINIMIZED_OPACITY + (1.0 - MINIMIZED_OPACITY) * level.hover
+            } else {
+                1.0
+            };
+            let carried = pressed && v.carrying.get();
+            layers.label.opacity(if carried { 0.3 } else { paler });
+            update_label(layers, &config, text, (x, width), rest.center().1, density);
+        } else {
+            layers.label.hide();
+        }
+
         let badge = item.badge.as_ref().and_then(|badge| {
             let font = NSFont::boldSystemFontOfSize(9.0);
             let height = 14.0;
@@ -1288,14 +1433,108 @@ impl BarView {
                 },
             )
         });
-        if let Some((picture, (w, h))) = badge {
+        let badge = badge.map(|(picture, (w, h))| {
             let (w, h) = (w * scale, h * scale);
             let x = (icon.right() + 4.0 * scale - w).min(plate.right() - w);
-            layers.badge.picture(Rect::new(x, icon.y - BADGE_RISE * scale, w, h), &picture);
+            (picture, Rect::new(x, icon.y - BADGE_RISE * scale, w, h))
+        });
+        if let Some((picture, place)) = &badge {
+            layers.badge.picture(*place, picture);
         } else {
             layers.badge.hide();
         }
+
+        if let Some(digit) = self.digit_of(index) {
+            let side = (config.icon_size / 2.0).clamp(14.0, 18.0).round();
+            let plate = icons::stamp(
+                format!("number {digit} {side} {largest} {density}"),
+                density * largest,
+                || (side, side),
+                |all| draw_number(digit, all),
+            );
+            if let Some((picture, (side, _))) = plate {
+                let badge = badge.map(|(_, place)| place);
+                let place = number_place(icon, frame.x, side * scale, scale, badge);
+                layers.number.picture(place, &picture);
+            }
+        } else {
+            layers.number.hide();
+        }
     }
+}
+
+/// Where the plate of a number key goes: at the upper left corner of the icon,
+/// as high as the badge. A wide badge on a small icon reaches that far, so the
+/// plate then makes way to the left, up to the edge of the button, or else goes
+/// below the badge.
+fn number_place(icon: Rect, edge: f64, side: f64, scale: f64, badge: Option<Rect>) -> Rect {
+    // The rounded corners may touch.
+    let slack = 1.5 * scale;
+    let x = (icon.x - side * 0.4).max(edge);
+    let place = Rect::new(x, icon.y - BADGE_RISE * scale, side, side);
+    match badge {
+        Some(badge) if badge.x + slack < place.right() => {
+            let x = (badge.x + slack - side).min(x).max(edge);
+            let y = if badge.x + slack < x + side { badge.bottom() } else { place.y };
+            Rect { x, y, ..place }
+        }
+        _ => place,
+    }
+}
+
+/// A dark plate with a light edge and a white digit, which shows on any icon and
+/// in both appearances.
+fn draw_number(digit: usize, all: Rect) {
+    let radius = all.h * 0.28;
+    draw::fill(all, radius, &NSColor::blackColor().colorWithAlphaComponent(0.85));
+    draw::outline(all, radius, &NSColor::whiteColor().colorWithAlphaComponent(0.75));
+    let font = NSFont::boldSystemFontOfSize((all.h * 0.72).round());
+    let text = digit.to_string();
+    draw::text(&text, all, &font, &NSColor::whiteColor(), NSTextAlignment::Center);
+}
+
+/// Shows a label from `x` on, `width` wide and centered on `middle`. It is drawn
+/// again only if it looks different, as that costs far more than moving it.
+fn update_label(
+    layers: &ButtonLayers,
+    config: &Config,
+    text: &str,
+    (x, width): (f64, f64),
+    middle: f64,
+    density: f64,
+) {
+    let ink = ink(config);
+    // Resolves colors that follow the appearance.
+    let Some(rgb) = ink.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) else { return };
+    let color =
+        [rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent(), rgb.alphaComponent()];
+    let font_size = (config.height / 4.0).clamp(11.0, 14.0).round();
+    let label = Label { text: app::shorten(text, 200), width, font_size, density, color };
+    let font = NSFont::systemFontOfSize(font_size);
+    // Room for one line, in whole pixels.
+    let pixels = |points: f64| (points * density).ceil() / density;
+    let size = (pixels(width), pixels((font_size * 1.4).ceil()));
+    let mut drawn = layers.text.borrow_mut();
+    if drawn.as_ref().is_none_or(|(old, _)| *old != label) {
+        let picture = icons::drawing(size, density, |all| {
+            draw::text(&label.text, all, &font, &ink, NSTextAlignment::Left);
+        });
+        *drawn = picture.map(|picture| (label, picture));
+    }
+    if let Some((_, picture)) = drawn.as_ref() {
+        // Between pixels, text would be blurred.
+        let snap = |v: f64| (v * density).round() / density;
+        let frame = Rect::new(snap(x), snap(middle - size.1 / 2.0), size.0, size.1);
+        layers.label.picture(frame, picture);
+    }
+}
+
+/// Between a slice and the top and bottom of the shelf.
+const SLICE_MARGIN: f64 = 5.0;
+
+/// Between the last slice and the end of the shelf, clear of the rounded corner.
+fn end_margin(config: &Config) -> f64 {
+    PADDING.max(corner_radius(config) * 0.5) + 4.0
 }
 
 /// How far badges stick out above their icon, at normal size.
@@ -1369,4 +1608,21 @@ const BARELY: f64 = 0.01;
 
 fn corner_radius(config: &Config) -> f64 {
     config.height / 2.0 * config.corner_rounding / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_stays_clear_of_the_badge() {
+        let icon = Rect::new(8.0, 5.0, 20.0, 20.0);
+        let place = |badge| number_place(icon, 0.0, 14.0, 1.0, badge);
+        let usual = place(None);
+        assert_eq!((usual.right(), usual.y), (16.4, 1.5), "over the upper left corner");
+        let badge = |x| Some(Rect::new(x, 1.5, 32.0 - x, 14.0));
+        assert_eq!(place(badge(18.0)), usual);
+        assert_eq!(place(badge(14.0)), Rect::new(1.5, 1.5, 14.0, 14.0), "aside");
+        assert_eq!(place(badge(8.0)), Rect::new(0.0, 15.5, 14.0, 14.0), "below");
+    }
 }

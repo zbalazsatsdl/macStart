@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::app::{Controller, later};
+use crate::layout::Item;
 use crate::model::{App, Window, WindowId};
 use crate::platform::thumbnails::{self, Shot};
 use crate::slices::Region;
@@ -246,10 +247,19 @@ impl Controller {
         self.update_items();
     }
 
-    /// The user turned to an app, so its marks have served their purpose.
-    pub fn acknowledge(&self, key: &str) {
+    /// The user turned to what a button stands for, so its marks have served
+    /// their purpose. The button of one window stands for that window, and the
+    /// first one of an app also for those that have closed.
+    pub fn acknowledge(&self, item: &Item) {
         let before = self.done.borrow().len();
-        self.done.borrow_mut().retain(|d| d.key != key);
+        let snapshot = self.snapshot.borrow().clone();
+        self.done.borrow_mut().retain(|d| {
+            let gone = || !snapshot.windows.iter().any(|w| w.id == d.window);
+            let here = item.label.is_none()
+                || item.windows.iter().any(|w| w.id == d.window)
+                || (!item.extra && gone());
+            d.key != item.key || !here
+        });
         if self.done.borrow().len() != before {
             self.update_items();
         }

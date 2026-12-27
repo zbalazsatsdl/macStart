@@ -5,8 +5,10 @@ pub mod cpu;
 pub mod dock;
 pub mod events;
 pub mod files;
+pub mod hotkeys;
 pub mod spotlight;
 pub mod thumbnails;
+pub mod titles;
 pub mod window_server;
 pub mod worker;
 

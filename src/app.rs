@@ -5,6 +5,7 @@
 //! `RefCell` borrow is held across a call that shows or closes something.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::NonNull;
@@ -35,17 +36,19 @@ use objc2_foundation::{
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::carry::Trail;
-use crate::config::Config;
+use crate::config::{self, Combine, Config};
 use crate::dust::{AWAY, Dust};
 use crate::geometry::Rect;
 use crate::heat::Heat;
 use crate::jars::{self, Awaited};
 use crate::launches::Launches;
-use crate::layout::{self, Click, Item, Kind, Pin, shows_pins};
+use crate::layout::{self, Buttons, Click, Item, Kind, Pin, shows_pins};
 use crate::model::{App, Display, DisplayId, Pid, ReservedStrip, Snapshot, Window, WindowId};
+use crate::numbers::Numbers;
 use crate::places;
 use crate::platform::events::{self, Event};
 use crate::platform::thumbnails::{self, Image, Shot};
+use crate::platform::titles::Titles;
 use crate::platform::worker::{self, Move, Observation, Report, Request, WindowAction};
 use crate::platform::{ax, dock, spotlight, window_server};
 use crate::rewind::{self, History, Session};
@@ -78,6 +81,9 @@ const APPS: Duration = Duration::from_secs(15);
 const STARTING: Duration = Duration::from_secs(3);
 /// Titles are not read again sooner than this.
 const TITLES: Duration = Duration::from_secs(3);
+/// The least time between two looks because apps announced new titles. Some do
+/// that all the time.
+const RETITLE: Duration = Duration::from_secs(1);
 /// The pointer has to rest on an icon before previews are taken.
 const PREVIEW_REST: Duration = Duration::from_millis(120);
 /// The system's list of all apps.
@@ -96,8 +102,8 @@ pub fn controller() -> Option<&'static Controller> {
     CONTROLLER.with(|c| c.get().copied())
 }
 
-/// The features in `carry`, `dust`, `rewind`, `slices` and `watch` each add
-/// their own methods and use the fields named after them.
+/// The features in `carry`, `dust`, `numbers`, `rewind`, `slices` and `watch`
+/// each add their own methods and use the fields named after them.
 pub struct Controller {
     pub mtm: MainThreadMarker,
     pub config: RefCell<Config>,
@@ -127,6 +133,12 @@ pub struct Controller {
     refreshed: Cell<Instant>,
     /// When titles were last looked up because the pointer came to a bar.
     thorough: Cell<Option<Instant>>,
+    /// Listens for new titles while they label buttons.
+    titles: RefCell<Option<Titles>>,
+    /// Apps that announced new titles, which have not been read yet.
+    renamed: RefCell<HashSet<Pid>>,
+    /// When titles were last read for that.
+    retitled: Cell<Instant>,
     /// The monitors are off.
     asleep: Cell<bool>,
     /// Runs while something needs pictures of windows.
@@ -153,6 +165,7 @@ pub struct Controller {
     pub choosing: RefCell<Option<(Window, DisplayId)>>,
     pub watches: RefCell<Vec<Watched>>,
     pub done: RefCell<Vec<Done>>,
+    pub numbers: RefCell<Numbers>,
 }
 
 /// What a menu on the bar is about.
@@ -362,7 +375,7 @@ fn give_memory_back() {
 }
 
 /// Calls `f` every so many seconds. The run loop keeps the timer.
-fn repeat(seconds: f64, f: fn(&Controller)) -> Retained<NSTimer> {
+pub fn repeat(seconds: f64, f: fn(&Controller)) -> Retained<NSTimer> {
     let block = RcBlock::new(move |_: NonNull<NSTimer>| {
         if let Some(app) = controller() {
             f(app);
@@ -426,6 +439,9 @@ impl Controller {
             due: Cell::new(None),
             refreshed: Cell::new(Instant::now()),
             thorough: Cell::new(None),
+            titles: RefCell::new(None),
+            renamed: RefCell::default(),
+            retitled: Cell::new(Instant::now()),
             asleep: Cell::new(false),
             pulse: RefCell::new(None),
             beat: Cell::new(0),
@@ -446,6 +462,7 @@ impl Controller {
             choosing: RefCell::new(None),
             watches: RefCell::default(),
             done: RefCell::default(),
+            numbers: RefCell::default(),
         }));
         CONTROLLER.with(|c| _ = c.set(app));
 
@@ -520,10 +537,14 @@ impl Controller {
 
     /// Looks at everything, whether or not something was announced.
     fn tick(&self) {
+        // VoiceOver can be turned on at any time, also while nothing else happens.
+        self.sync_number_keys();
         if self.is_paused() {
             return;
         }
         self.place_bars();
+        self.listen_for_titles();
+        self.reread_unheard_titles();
         self.refresh();
         self.remember_windows();
         self.settle_dust();
@@ -620,6 +641,55 @@ impl Controller {
             self.thorough.set(Some(now));
             self.look(true);
         }
+    }
+
+    /// Has apps announce new titles while windows can have labels, and stops
+    /// that otherwise. Calling it again retries apps that did not answer.
+    fn listen_for_titles(&self) {
+        let snapshot = self.snapshot.borrow().clone();
+        let wanted = self.config.borrow().combine != Combine::Always && snapshot.ax_trusted;
+        let mut titles = self.titles.borrow_mut();
+        if !wanted {
+            titles.take();
+            return;
+        }
+        let titles = titles.get_or_insert_with(|| {
+            Titles::start(|pid| {
+                if let Some(app) = controller() {
+                    app.renamed(pid);
+                }
+            })
+        });
+        titles.follow(snapshot.apps.iter().map(|a| a.pid).collect());
+    }
+
+    /// Apps that cannot be listened to are asked with every slow look instead.
+    fn reread_unheard_titles(&self) {
+        let titles = self.titles.borrow();
+        let Some(titles) = titles.as_ref() else { return };
+        let snapshot = self.snapshot.borrow().clone();
+        let unheard = snapshot.apps.iter().map(|a| a.pid).filter(|pid| !titles.hears(*pid));
+        _ = self.worker.send(Request::Retitle(unheard.collect()));
+    }
+
+    /// An app announced a new title. Announcements that follow soon are taken
+    /// together.
+    fn renamed(&self, pid: Pid) {
+        let mut renamed = self.renamed.borrow_mut();
+        let planned = !renamed.is_empty();
+        renamed.insert(pid);
+        if planned {
+            return;
+        }
+        let since = self.retitled.get().elapsed();
+        later(RETITLE.saturating_sub(since).max(SOON), |app| {
+            let pids = app.renamed.take().into_iter().collect();
+            app.retitled.set(Instant::now());
+            _ = app.worker.send(Request::Retitle(pids));
+            if !app.is_paused() {
+                app.refresh();
+            }
+        });
     }
 
     /// Who is running, as far as that is known without asking for each process.
@@ -755,11 +825,16 @@ impl Controller {
         let before = self.snapshot.replace(Rc::new(snapshot));
         let snapshot = self.snapshot.borrow().clone();
         let another_app = before.frontmost != snapshot.frontmost;
+        self.check_number_press();
         self.follow_launches(&before, &snapshot);
         if another_app {
             self.settle_dust();
         }
         self.update_items();
+        self.follow_numbers();
+        if before.apps != snapshot.apps || before.ax_trusted != snapshot.ax_trusted {
+            self.listen_for_titles();
+        }
         // Once now, and once when it has lasted long enough to count.
         self.remember_windows();
         later(rewind::SETTLE + SOON, Controller::remember_windows);
@@ -771,7 +846,7 @@ impl Controller {
         let pins = self.pins.borrow().clone();
         let mut places = self.places.borrow().clone();
         let mut jars = vec![];
-        let (pins_on, warn) = {
+        let (pins_on, warn, combine) = {
             let config = self.config.borrow();
             if config.window_jars {
                 snapshot.jarred = jars::put_away(&config.jars, &snapshot);
@@ -779,22 +854,25 @@ impl Controller {
             }
             // Nothing is known before the first look.
             let known = !snapshot.apps.is_empty();
-            (config.pins_on, config.warn_accessibility && known && !snapshot.ax_trusted)
+            let warn = config.warn_accessibility && known && !snapshot.ax_trusted;
+            (config.pins_on, warn, config.combine)
         };
         // Jars can hold windows of all monitors, so every bar has them.
         places.splice(0..0, jars.iter().cloned());
         for bar in self.bars() {
             let Some(display) = displays.iter().find(|d| d.id == bar.display) else { continue };
             if !bar.view.is_dragging() {
-                let mut items = layout::items_for(display, &displays, &snapshot, &pins, pins_on);
-                for item in &mut items {
-                    item.launching = !item.minimized && self.launches.borrow().has(&item.key);
+                let apps = layout::items_for(display, &displays, &snapshot, &pins, pins_on);
+                let places = if shows_pins(display, pins_on) { &places } else { &jars };
+                let focused = snapshot.focused;
+                let buttons = Buttons::new(apps, focused, combine, warn, places, |item| {
+                    item.launching =
+                        !item.minimized && !item.extra && self.launches.borrow().has(&item.key);
                     if item.running() {
                         self.mark(item, &snapshot);
                     }
-                }
-                let places = if shows_pins(display, pins_on) { &places } else { &jars };
-                bar.view.set_items(layout::furnish(items, warn, places));
+                });
+                bar.view.set_items(buttons);
             }
         }
         if let Some((display, item)) = self.flyout_owner() {
@@ -805,13 +883,14 @@ impl Controller {
 
     /// Adds what MacStart knows about an app beyond its windows.
     fn mark(&self, item: &mut Item, snapshot: &Snapshot) {
-        item.heat = if item.minimized { 0.0 } else { self.heat.borrow().of(&item.pids) };
+        let calm = item.minimized || item.extra;
+        item.heat = if calm { 0.0 } else { self.heat.borrow().of(&item.pids) };
         item.dust = self.dust.borrow().on(&item.key, self.config.borrow().dust_hours);
         let here = |id: WindowId| item.windows.iter().any(|w| w.id == id);
         item.watched = self.watches.borrow().iter().any(|w| here(w.window.id));
         item.done = self.done.borrow().iter().any(|d| {
             let gone = !snapshot.windows.iter().any(|w| w.id == d.window);
-            d.key == item.key && (gone || here(d.window))
+            d.key == item.key && ((gone && !item.extra) || here(d.window))
         });
     }
 
@@ -947,9 +1026,15 @@ impl Controller {
     }
 
     fn app_clicked(&self, display: DisplayId, item: &Item) {
-        self.acknowledge(&item.key);
+        self.acknowledge(item);
+        self.forget_number_press();
         let snapshot = self.snapshot.borrow().clone();
-        match layout::click(item, &snapshot) {
+        self.carry_out(display, item, layout::click(item, &snapshot));
+    }
+
+    /// Does what a click or a number key on an app's button means.
+    pub fn carry_out(&self, display: DisplayId, item: &Item, click: Click) {
+        match click {
             Click::Open => {
                 self.close_flyout();
                 self.open(&item.key, item.path.as_deref());
@@ -1169,8 +1254,8 @@ impl Controller {
             Action::CloseWindows(windows) => {
                 windows.iter().for_each(|w| self.act(w, WindowAction::Close));
             }
-            Action::Pin(key) => self.edit_pins(|pins| pins.push(key)),
-            Action::Unpin(key) => self.edit_pins(|pins| pins.retain(|k| *k != key)),
+            Action::Pin(key) => self.set_pinned(&key, true),
+            Action::Unpin(key) => self.set_pinned(&key, false),
             Action::ShowInFinder(path) => {
                 let root = ns_string!("");
                 NSWorkspace::sharedWorkspace()
@@ -1362,14 +1447,20 @@ impl Controller {
             bar.view.configure(&self.config.borrow());
         }
         self.place_bars();
+        self.sync_number_keys();
         self.take_temperature();
         self.update_items();
+        self.listen_for_titles();
         self.save_soon();
         let hide_dock = self.config.borrow().hide_system_dock;
         if hide_dock != dock_was_hidden {
             if hide_dock { self.hide_dock() } else { self.restore_dock() }
         }
         self.update_settings();
+    }
+
+    pub fn set_pinned(&self, key: &str, pinned: bool) {
+        self.edit_pins(|pins| config::set_pinned(pins, key, pinned));
     }
 
     fn edit_pins(&self, change: impl FnOnce(&mut Vec<String>)) {
@@ -1379,6 +1470,7 @@ impl Controller {
         self.config.borrow_mut().pins = Some(keys);
         self.save();
         self.update_items();
+        self.update_settings();
     }
 
     /// `order` lists the pins that were visible. Others, whose app is missing

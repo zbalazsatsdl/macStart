@@ -270,7 +270,7 @@ pub fn stamp(
 }
 
 /// Runs `draw` like in a flipped view of this size.
-fn drawing((w, h): (f64, f64), density: f64, draw: impl FnOnce(Rect)) -> Option<Picture> {
+pub fn drawing((w, h): (f64, f64), density: f64, draw: impl FnOnce(Rect)) -> Option<Picture> {
     let height = (h * density).ceil();
     let canvas = canvas((w * density).ceil() as usize, height as usize, is_wide())?;
     CGContext::translate_ctm(Some(&canvas), 0.0, height);
