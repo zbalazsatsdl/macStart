@@ -12,18 +12,20 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 };
 use objc2_app_kit::{
-    NSColor, NSColorSpace, NSDragOperation, NSDraggingInfo, NSEvent, NSEventPhase, NSFont,
-    NSGlassEffectView, NSPanel, NSPasteboardTypeFileURL, NSTextAlignment, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindowOcclusionState, NSWorkspace,
+    NSColor, NSDragOperation, NSDraggingInfo, NSEvent, NSEventPhase, NSFont, NSGlassEffectView,
+    NSPanel, NSPasteboardTypeFileURL, NSTextAlignment, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindowOcclusionState, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSPoint, NSProcessInfo, NSRect, NSSize, NSURL};
 use objc2_quartz_core::CALayer;
 
 use super::icons::Picture;
 use super::layers::{self, Layer};
+use super::penguin::PenguinLayers;
+use super::stats::{Sizes, StatsLayer};
 use super::{Glass, draw, glass_panel, icons};
 use crate::app::{self, MenuFor};
-use crate::config::Config;
+use crate::config::{Combine, Config};
 use crate::geometry::Rect;
 use crate::layout::{
     Buttons, Item, Kind, LABEL_GAP, Magnifier, PADDING, Row, SPACING, app_order, drop_index, mate,
@@ -31,8 +33,10 @@ use crate::layout::{
 };
 use crate::model::{DisplayId, Window};
 use crate::pairs::DOTS;
+use crate::penguin::{self, Surfer, Water};
 use crate::places::{self, Fate};
 use crate::platform::files;
+use crate::stats::Figures;
 
 pub struct Bar {
     pub display: DisplayId,
@@ -130,9 +134,11 @@ struct BarLayers {
     inner: Layer,
     target: Layer,
     desktop: Layer,
+    stats: StatsLayer,
     separators: Vec<Layer>,
     slices: HashMap<u64, Layer>,
     buttons: HashMap<String, ButtonLayers>,
+    penguin: PenguinLayers,
 }
 
 impl BarLayers {
@@ -143,9 +149,11 @@ impl BarLayers {
             inner: Layer::on(&root),
             target: Layer::on(&root),
             desktop: Layer::on(&root),
+            stats: StatsLayer::new(&root),
             separators: vec![],
             slices: HashMap::new(),
             buttons: HashMap::new(),
+            penguin: PenguinLayers::new(&root),
             root,
         }
     }
@@ -301,6 +309,12 @@ pub struct Ivars {
     mate: RefCell<Option<String>>,
     /// Icons that jump.
     jumps: RefCell<HashMap<String, Jump>>,
+    /// The statistics, if this bar has them.
+    figures: RefCell<Option<Figures>>,
+    /// How large the statistics are at this height of the bar, once that is known.
+    stats_sizes: Cell<Option<Sizes>>,
+    /// What the statistics take from the left end of the shelf. 0 if they do not show.
+    lead: Cell<f64>,
     slices: RefCell<Vec<SliceView>>,
     pictures: RefCell<HashMap<u64, Picture>>,
     layers: RefCell<Option<BarLayers>>,
@@ -308,6 +322,8 @@ pub struct Ivars {
     scrolled: Cell<f64>,
     levels: RefCell<HashMap<String, Levels>>,
     animating: Cell<bool>,
+    /// The penguin and when he last moved, while icons are magnified.
+    surfer: Cell<Option<(Surfer, Instant)>>,
     /// While the number keys show: the digits that work, as bits.
     numbers: Cell<Option<u16>>,
 }
@@ -474,12 +490,16 @@ impl BarView {
             target: Cell::new(false),
             mate: RefCell::default(),
             jumps: RefCell::default(),
+            figures: RefCell::default(),
+            stats_sizes: Cell::new(None),
+            lead: Cell::new(0.0),
             slices: RefCell::default(),
             pictures: RefCell::default(),
             layers: RefCell::new(None),
             scrolled: Cell::new(0.0),
             levels: RefCell::default(),
             animating: Cell::new(false),
+            surfer: Cell::new(None),
             numbers: Cell::new(None),
         });
         // SAFETY: NSView's designated initializer.
@@ -586,6 +606,7 @@ impl BarView {
         // The sizes may be others now.
         icons::clear();
         self.ivars().config.replace(config.clone());
+        self.ivars().stats_sizes.set(None);
         self.arrange();
         self.refresh();
     }
@@ -650,6 +671,7 @@ impl BarView {
             return;
         }
         let combine = v.config.borrow().combine;
+        self.make_lead(combine);
         let row = self.row();
         let items = v.buttons.borrow().choose(combine, &row).to_vec();
         if *v.items.borrow() == items {
@@ -694,6 +716,48 @@ impl BarView {
         self.animate();
     }
 
+    /// Gives the statistics their place at the left end, if there is room for them.
+    fn make_lead(&self, combine: Combine) {
+        let v = self.ivars();
+        let row = Row { lead: self.wanted_lead(), ..self.row() };
+        let fits = v.buttons.borrow().leave_lead(combine, &row);
+        let lead = if fits { row.lead } else { 0.0 };
+        if v.lead.replace(lead) != lead {
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    fn wanted_lead(&self) -> f64 {
+        let v = self.ivars();
+        if v.figures.borrow().is_none() {
+            return 0.0;
+        }
+        end_margin(&v.config.borrow()) + self.stats_sizes().size().0
+    }
+
+    fn stats_sizes(&self) -> Sizes {
+        let v = self.ivars();
+        let sizes = v.stats_sizes.get().unwrap_or_else(|| Sizes::new(v.config.borrow().height));
+        v.stats_sizes.set(Some(sizes));
+        sizes
+    }
+
+    /// Shows new statistics, or none.
+    pub fn set_figures(&self, figures: Option<&Figures>) {
+        let v = self.ivars();
+        if v.figures.borrow().as_ref() == figures {
+            return;
+        }
+        let before = v.figures.replace(figures.cloned());
+        if before.is_some() != figures.is_some() {
+            // The buttons have another room now.
+            self.arrange();
+        }
+        if v.lead.get() > 0.0 {
+            self.setNeedsDisplay(true);
+        }
+    }
+
     /// The item with this id, and the space its button takes up while pointed at.
     /// The frame's height is measured from the bottom of the bar.
     pub fn button(&self, id: &str) -> Option<(Item, Rect)> {
@@ -706,10 +770,10 @@ impl BarView {
         } else {
             self.magnifier().settled(&resting, i)?
         };
-        Some((
-            items[i].clone(),
-            Rect { y: 0.0, h: v.config.borrow().height + self.gap() + self.overhang(), ..frame },
-        ))
+        // He should not hide behind the flyout.
+        let penguin = if self.has_surfer() { self.penguin_size() * penguin::STANDING } else { 0.0 };
+        let h = v.config.borrow().height + self.gap() + self.overhang() + penguin;
+        Some((items[i].clone(), Rect { y: 0.0, h, ..frame }))
     }
 
     pub fn set_slices(&self, slices: Vec<SliceView>) {
@@ -865,7 +929,7 @@ impl BarView {
     fn magnifier(&self) -> Magnifier {
         let scale = self.magnification();
         let mut magnifier = Magnifier::new(scale, self.bounds().size.width - 2.0 * self.gap());
-        magnifier.limits.0 += self.gap();
+        magnifier.limits.0 += self.gap() + self.ivars().lead.get();
         magnifier.limits.1 += self.gap();
         if let Some((_, first)) = self.slice_frames().first() {
             magnifier.limits.1 = magnifier.limits.1.min(first.x - PADDING / 2.0);
@@ -884,7 +948,14 @@ impl BarView {
         let reserve = self.slice_room();
         let config = self.ivars().config.borrow();
         let max_width = self.bounds().size.width - 2.0 * config.gap;
-        Row { compact, max_width, reserve, height: config.height, alignment: config.alignment }
+        Row {
+            compact,
+            max_width,
+            lead: self.ivars().lead.get(),
+            reserve,
+            height: config.height,
+            alignment: config.alignment,
+        }
     }
 
     fn resting_frames(&self) -> Vec<Rect> {
@@ -900,6 +971,13 @@ impl BarView {
         let labeled = item.label.is_some() && text_room(button.w, compact).is_some();
         let button = if labeled { Rect { w: compact, ..button } } else { button };
         icon_frame(button, self.ivars().config.borrow().icon_size, scale)
+    }
+
+    /// The same with everything that moves or shrinks it.
+    fn standing_icon(&self, item: &Item, button: Rect, scale: f64) -> Rect {
+        let mut icon = self.icon_in(item, button, scale);
+        icon.y -= self.jump(&item.id);
+        if item.minimized { smaller(icon, MINIMIZED_SIZE) } else { icon }
     }
 
     /// The buttons as they look right now.
@@ -922,7 +1000,9 @@ impl BarView {
             let i = button?;
             let scale = frames[i].w / self.resting_frames()[i].w;
             let icon = self.icon_in(self.ivars().items.borrow().get(i)?, frames[i], scale);
-            return icon.contains(p.x, p.y).then_some(Hit::Button(i));
+            // The penguin is on the way from the icon to the flyout above it.
+            let penguin = self.surfer_frame().is_some_and(|f| f.contains(p.x, p.y));
+            return (penguin || icon.contains(p.x, p.y)).then_some(Hit::Button(i));
         }
         if p.x >= shelf.right() - PADDING {
             return Some(Hit::ShowDesktop);
@@ -949,6 +1029,10 @@ impl BarView {
             }
         }
         self.set_hover(p.and_then(|p| self.hit(p)));
+        if v.surfer.get().is_some() {
+            // He may be asleep, with nothing else moving.
+            self.animate();
+        }
     }
 
     fn set_hover(&self, hover: Option<Hit>) {
@@ -1157,6 +1241,9 @@ impl BarView {
             Hit::Button(i) => {
                 let item = v.items.borrow().get(i).cloned();
                 if let Some(item) = item {
+                    if item.kind == Kind::App {
+                        self.celebrate();
+                    }
                     app.clicked(v.display, &item);
                 }
             }
@@ -1211,9 +1298,10 @@ impl BarView {
         jumps.retain(|_, jump| !instant && !jump.is_over());
         let jumping = !jumps.is_empty();
         drop(jumps);
-        let magnified = if zoom > 0.0 { self.overhang() } else { 0.0 };
+        let magnified = if zoom > 0.0 { self.headroom() } else { 0.0 };
         self.make_room(if jumping { magnified.max(self.jump_height()) } else { magnified });
-        if moving || jumping {
+        let surfing = self.surf();
+        if moving || jumping || surfing {
             v.animating.set(true);
             let display = v.display;
             let next = DispatchTime::try_from(time).unwrap_or(DispatchTime::NOW);
@@ -1225,6 +1313,95 @@ impl BarView {
                 }
             });
         }
+    }
+
+    /// Whether the penguin comes when icons are magnified. He never stands still
+    /// for long, so he stays away if the user wants less motion.
+    fn has_surfer(&self) -> bool {
+        self.ivars().config.borrow().penguin
+            && self.magnification() > 1.0
+            && !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+
+    /// The sides of the square that the penguin stands in: as large as the icon
+    /// below him.
+    fn penguin_size(&self) -> f64 {
+        (self.ivars().config.borrow().icon_size * self.magnification()).round()
+    }
+
+    /// How much room magnified icons and the penguin need above the shelf.
+    fn headroom(&self) -> f64 {
+        let penguin = if self.has_surfer() { self.penguin_size() * penguin::HEADROOM } else { 0.0 };
+        self.overhang() + penguin.ceil()
+    }
+
+    /// Moves the penguin along. Returns whether he keeps moving.
+    fn surf(&self) -> bool {
+        // The main thread may have been busy.
+        const LONGEST: f64 = 0.05;
+        let v = self.ivars();
+        let icons = self.standing_icons();
+        let middle = |icon: &Rect| icon.center().0;
+        let pointer = v.pointer.get();
+        let near = |x: f64| (x - pointer).abs();
+        let perch = icons.iter().map(middle).min_by(|a, b| near(*a).total_cmp(&near(*b)));
+        let Some(perch) = perch.filter(|_| v.zoom.get() > 0.0 && self.has_surfer()) else {
+            v.surfer.set(None);
+            return false;
+        };
+        // Beside the row there is no wave.
+        let pointer = pointer.clamp(middle(&icons[0]), middle(&icons[icons.len() - 1]));
+        let now = Instant::now();
+        let (mut surfer, before) = v.surfer.get().unwrap_or((Surfer::new(pointer), now));
+        let seconds = (now - before).as_secs_f64().min(LONGEST);
+        let moving = surfer.pass(seconds, pointer, perch, self.compact_width());
+        v.surfer.set(Some((surfer, now)));
+        moving
+    }
+
+    /// The penguin is happy about a click.
+    fn celebrate(&self) {
+        let v = self.ivars();
+        if let Some((mut surfer, since)) = v.surfer.get() {
+            surfer.celebrate();
+            v.surfer.set(Some((surfer, since)));
+            self.animate();
+        }
+    }
+
+    /// The icons as they look right now, without the empty space above them.
+    fn standing_icons(&self) -> Vec<Rect> {
+        let (resting, frames) = (self.resting_frames(), self.frames());
+        let items = self.ivars().items.borrow();
+        let icons = items.iter().zip(resting.iter().zip(&frames));
+        icons
+            .map(|(item, (rest, frame))| self.standing_icon(item, *frame, frame.w / rest.w))
+            .map(|icon| icon.inset(0.0, ICON_EDGE * icon.h))
+            .collect()
+    }
+
+    /// The water that the penguin surfs on.
+    fn water(&self, surfer: &Surfer) -> Option<Water> {
+        Water::new(&self.standing_icons(), self.penguin_size(), surfer)
+    }
+
+    /// The square that the penguin stands in, and how the wave tilts him.
+    fn surfer_place(&self, surfer: &Surfer, water: &Water) -> (Rect, f64) {
+        let size = self.penguin_size();
+        // The board is a bit in the water.
+        let y = water.surface(surfer.x) - size * (0.96 + surfer.look().lift);
+        let frame = Rect::new(surfer.x - size / 2.0, y.max(0.0), size, size);
+        (frame, water.slope(surfer.x, size / 2.0))
+    }
+
+    fn surfer_frame(&self) -> Option<Rect> {
+        let (surfer, _) = self.ivars().surfer.get()?;
+        Some(self.surfer_place(&surfer, &self.water(&surfer)?).0)
+    }
+
+    /// Shows the penguin at some moment, for rendering without a run loop.
+    pub fn show_surfer(&self, surfer: Surfer) {
+        self.ivars().surfer.set(Some((surfer, Instant::now())));
     }
 
     fn jump_height(&self) -> f64 {
@@ -1256,7 +1433,9 @@ impl BarView {
         let v = self.ivars();
         v.pointer.set(pointer.unwrap_or(0.0));
         v.zoom.set(if pointer.is_some() { 1.0 } else { 0.0 });
-        v.room.set(if pointer.is_some() { self.overhang() } else { 0.0 });
+        v.room.set(if pointer.is_some() { self.headroom() } else { 0.0 });
+        let surfer = pointer.filter(|_| self.has_surfer()).map(Surfer::new);
+        v.surfer.set(surfer.map(|surfer| (surfer, Instant::now())));
         let resting = |i: &Item| (i.id.clone(), Levels { hover: 0.0, active: active_target(i) });
         let levels = v.items.borrow().iter().map(resting).collect();
         v.levels.replace(levels);
@@ -1271,6 +1450,7 @@ impl BarView {
             let mut layers = v.layers.borrow_mut();
             let layers = layers.get_or_insert_with(|| BarLayers::new(root));
             self.update_shelf(layers);
+            self.update_stats(layers, density);
             self.update_slices(layers);
 
             let items = v.items.borrow();
@@ -1281,6 +1461,16 @@ impl BarView {
             let resting = self.resting_frames();
             let frames = self.frames();
             self.update_separators(layers, &splits(&items), &frames);
+            let surfer = v.surfer.get().filter(|_| self.has_surfer()).map(|(surfer, _)| surfer);
+            match surfer.and_then(|surfer| Some((surfer, self.water(&surfer)?))) {
+                Some((surfer, water)) => {
+                    let (frame, slope) = self.surfer_place(&surfer, &water);
+                    let zoom = v.zoom.get();
+                    layers.penguin.show_water(&water, zoom, density);
+                    layers.penguin.show(&surfer.look(), frame, slope, zoom, density);
+                }
+                None => layers.penguin.hide(),
+            }
             for (i, item) in items.iter().enumerate() {
                 let (Some(rest), Some(frame)) = (resting.get(i), frames.get(i)) else {
                     // There is no room for it.
@@ -1344,6 +1534,18 @@ impl BarView {
         } else {
             layers.desktop.hide();
         }
+    }
+
+    fn update_stats(&self, layers: &BarLayers, density: f64) {
+        let v = self.ivars();
+        let figures = v.figures.borrow();
+        let Some(figures) = figures.as_ref().filter(|_| v.lead.get() > 0.0) else {
+            layers.stats.hide();
+            return;
+        };
+        let (shelf, config) = (self.shelf(), v.config.borrow());
+        let place = (shelf.x + end_margin(&config), shelf.center().1);
+        layers.stats.show(figures, self.stats_sizes(), place, &ink(&config), density);
     }
 
     fn update_separators(&self, layers: &mut BarLayers, splits: &[usize], frames: &[Rect]) {
@@ -1421,11 +1623,7 @@ impl BarView {
         // One set of bitmaps for icons at rest, and a larger one for all that move.
         let moving = scale > 1.0 || pressed;
         let largest = if moving { magnification } else { 1.0 };
-        let mut icon = self.icon_in(item, frame, scale);
-        icon.y -= self.jump(&item.id);
-        if item.minimized {
-            icon = smaller(icon, MINIMIZED_SIZE);
-        }
+        let icon = self.standing_icon(item, frame, scale);
         let shrink = if pressed { icon.w * 0.07 } else { 0.0 };
         // Pointing at a dusty icon wipes it clean for the moment.
         let dust = if item.done { 0.0 } else { item.dust * (1.0 - level.hover) };
@@ -1488,12 +1686,17 @@ impl BarView {
             None
         };
         if let Some((name, color)) = mark {
-            let size = (normal * 0.42).max(12.0);
+            // A minimized icon is small, and its mark has to be readable anyway.
+            let size =
+                if name == "minus" { (normal * 0.5).max(15.0) } else { (normal * 0.42).max(12.0) };
             let disc = icons::stamp(
                 format!("{name} {size} {largest}"),
                 density * largest,
                 || (size, size),
-                |all| draw::symbol(name, all, &color),
+                |all| match name {
+                    "minus" => draw::minus(all, &color),
+                    _ => draw::symbol(name, all, &color),
+                },
             );
             if let Some((picture, _)) = disc {
                 let size = size * scale;
@@ -1661,10 +1864,7 @@ fn update_label(
     density: f64,
 ) {
     let ink = ink(config);
-    // Resolves colors that follow the appearance.
-    let Some(rgb) = ink.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) else { return };
-    let color =
-        [rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent(), rgb.alphaComponent()];
+    let Some(color) = draw::components(&ink) else { return };
     let font_size = (config.height / 4.0).clamp(11.0, 14.0).round();
     let label = Label { text: app::shorten(text, 200), width, font_size, density, color };
     let font = NSFont::systemFontOfSize(font_size);
@@ -1689,7 +1889,7 @@ fn update_label(
 /// Between a slice and the top and bottom of the shelf.
 const SLICE_MARGIN: f64 = 5.0;
 
-/// Between the last slice and the end of the shelf, clear of the rounded corner.
+/// Between the statistics or the last slice and the end of the shelf, clear of the rounded corner.
 fn end_margin(config: &Config) -> f64 {
     PADDING.max(corner_radius(config) * 0.5) + 4.0
 }
@@ -1711,6 +1911,9 @@ fn icon_frame(button: Rect, icon_size: f64, scale: f64) -> Rect {
 /// Icons of minimized windows are smaller and paler than others.
 const MINIMIZED_SIZE: f64 = 0.78;
 const MINIMIZED_OPACITY: f64 = 0.6;
+
+/// Icons of apps have this much empty space above them, in their own height.
+const ICON_EDGE: f64 = 0.09;
 
 /// Shrinks an icon towards the middle of its lower edge.
 fn smaller(icon: Rect, share: f64) -> Rect {

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -16,16 +17,30 @@ use crate::app;
 use crate::config::Config;
 use crate::layout::{Buttons, Kind, arrange, display_of, items_for, shows_pins};
 use crate::model::{Display, Snapshot, Window};
+use crate::penguin::Surfer;
 use crate::platform::dock;
+use crate::platform::system;
 use crate::platform::worker::{Observation, Worker};
+use crate::stats::{self, Figures, Stats};
 use crate::ui::bar::BarView;
 use crate::ui::flyout::FlyoutView;
 use crate::ui::hint::{self, HintView};
+use crate::ui::layers;
 use crate::ui::settings::{SettingsWindow, Status};
 use crate::{jars, pairs, places};
 
-fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Buttons)>) {
+/// What the bars would show.
+struct Look {
+    config: Config,
+    snapshot: Snapshot,
+    bars: Vec<(Display, Buttons)>,
+    figures: Figures,
+}
+
+fn look(mtm: MainThreadMarker) -> Look {
     let config = Config::load(&Config::path());
+    let mut stats = Stats::default();
+    stats.pass(Instant::now(), system::read());
     let pins = app::resolve_pins(&config.pins.clone().unwrap_or_else(dock::pinned_apps));
     let seen = Observation { count_tabs: config.counts, ..app::observe() };
     let mut snapshot = Worker::new().snapshot(seen);
@@ -52,7 +67,10 @@ fn look(mtm: MainThreadMarker) -> (Config, Snapshot, Vec<(Display, Buttons)>) {
             (d.clone(), buttons)
         })
         .collect();
-    (config, snapshot, bars)
+    // Everything above has taken a moment, which is enough to see how busy the
+    // processor is.
+    stats.pass(Instant::now(), system::read());
+    Look { config, snapshot, bars, figures: stats.figures() }
 }
 
 /// A bar as wide as the monitor, which picks the buttons that fit.
@@ -71,8 +89,13 @@ fn bar(
 /// Prints the contents of every bar.
 pub fn dump(mtm: MainThreadMarker) {
     NSApplication::sharedApplication(mtm);
-    let (config, snapshot, bars) = look(mtm);
+    let Look { config, snapshot, bars, figures } = look(mtm);
     println!("accessibility: {}", if snapshot.ax_trusted { "granted" } else { "not granted" });
+    if config.stats {
+        let Figures { memory, swap, cpu, own } = &figures;
+        let texts = [memory, swap, cpu, own].map(|f| format!("{} {}", f.label, f.text));
+        println!("statistics: {}", texts.join(", "));
+    }
     for (display, buttons) in bars {
         let items = bar(mtm, &config, &display, &buttons).items();
         let primary = if display.primary { ", primary" } else { "" };
@@ -116,23 +139,31 @@ pub fn dump(mtm: MainThreadMarker) {
     }
 }
 
-/// Draws every bar, also with its number keys, the flyout with the most windows,
+/// Draws every bar, also with its number keys and the penguin, the flyout with the most windows,
 /// the suggestion of a pair and the settings window to PNG files.
 pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(dir)?;
     NSApplication::sharedApplication(mtm);
-    let (config, _, bars) = look(mtm);
+    let Look { config, bars, figures, .. } = look(mtm);
     // SAFETY: constant strings.
     let looks = unsafe { [("light", NSAppearanceNameAqua), ("dark", NSAppearanceNameDarkAqua)] };
     for (look, name) in looks {
         let appearance = NSAppearance::appearanceNamed(name).ok_or("no such appearance")?;
         for (display, buttons) in &bars {
             let view = bar(mtm, &config, display, buttons);
+            view.set_figures(stats::shows_on(&config, display.primary).then_some(&figures));
             // The middle of the bar is where the pointer has buttons around it.
             for (kind, pointer) in [("bar", None), ("magnified", Some(display.bounds.w / 2.0))] {
                 view.settle(pointer);
                 let size = (display.bounds.w, view.wanted_height());
                 let file = dir.join(format!("{kind}-{}-{look}.png", view.display()));
+                save(mtm, &view, size, &appearance, &file)?;
+            }
+            for (kind, surfer) in surfers(display.bounds.w / 2.0, config.icon_size) {
+                view.settle(Some(display.bounds.w / 2.0));
+                view.show_surfer(surfer);
+                let size = (display.bounds.w, view.wanted_height());
+                let file = dir.join(format!("penguin-{kind}-{}-{look}.png", view.display()));
                 save(mtm, &view, size, &appearance, &file)?;
             }
             view.settle(None);
@@ -168,6 +199,33 @@ pub fn render(mtm: MainThreadMarker, dir: &Path) -> Result<(), Box<dyn std::erro
         save_settings(mtm, &config, &appearance, dir, look)?;
     }
     Ok(())
+}
+
+/// Everything that the penguin does, with the pointer ending up at `x`.
+fn surfers(x: f64, button: f64) -> [(&'static str, Surfer); 4] {
+    const FRAME: f64 = 0.016;
+    // The speed is in buttons per second.
+    let after = |speed: f64, seconds: f64| {
+        let frames = (seconds / FRAME).round();
+        let step = speed * button * FRAME;
+        let mut surfer = Surfer::new(x - step * frames);
+        for i in 1..=frames as usize {
+            let pointer = x - step * (frames - i as f64);
+            surfer.pass(FRAME, pointer, pointer, button);
+        }
+        surfer
+    };
+    let mut happy = after(0.0, 0.1);
+    happy.celebrate();
+    for _ in 0..25 {
+        happy.pass(FRAME, x, x, button);
+    }
+    [
+        ("rides", after(6.0, 1.0)),
+        ("flips", after(20.0, 0.3)),
+        ("cheers", happy),
+        ("sleeps", after(0.0, 8.0)),
+    ]
 }
 
 /// Every page of the settings window. There is no controller in this mode, so
@@ -215,6 +273,10 @@ fn save(
     window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
     view.setFrame(frame);
     window.setContentView(Some(view));
+    view.displayIfNeeded();
+    if let Some(layer) = view.layer() {
+        layers::sort(&layer);
+    }
     picture(&window, file)
 }
 

@@ -13,10 +13,12 @@ mod layout;
 mod model;
 mod numbers;
 mod pairs;
+mod penguin;
 mod places;
 mod platform;
 mod rewind;
 mod slices;
+mod stats;
 mod ui;
 mod watch;
 

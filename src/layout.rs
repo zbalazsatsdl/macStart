@@ -353,6 +353,15 @@ impl Buttons {
         };
         if labels { &self.labeled } else { &self.combined }
     }
+
+    /// Whether all buttons fit next to what the row keeps free at its left end,
+    /// at least as icons. The buttons matter more, so it goes if they do not.
+    pub fn leave_lead(&self, combine: Combine, row: &Row) -> bool {
+        let items = if combine == Combine::Never { &self.labeled } else { &self.combined };
+        let gap = SEPARATOR * splits(items).len() as f64;
+        let icons = row.compact * items.len() as f64;
+        row.lead + icons + gap + 2.0 * PADDING <= row.max_width
+    }
 }
 
 /// The apps in the order of their buttons. One with several buttons counts once.
@@ -559,6 +568,8 @@ pub struct Row {
     /// The width of a button that only has an icon.
     pub compact: f64,
     pub max_width: f64,
+    /// Kept free at the left end, for the statistics.
+    pub lead: f64,
     /// Kept free at the right end while there are labels, for slices of windows.
     pub reserve: f64,
     pub height: f64,
@@ -571,7 +582,7 @@ impl Row {
         let labeled = items.iter().filter(|i| i.label.is_some()).count();
         let icons = self.compact * (items.len() - labeled) as f64;
         let gap = SEPARATOR * splits(items).len() as f64;
-        let left = self.max_width - 2.0 * PADDING - gap - self.reserve - icons;
+        let left = self.max_width - 2.0 * PADDING - gap - self.lead - self.reserve - icons;
         (labeled > 0).then(|| (left / labeled as f64).floor())
     }
 
@@ -585,20 +596,27 @@ impl Row {
         self.compact + LABEL_GAP + WIDEST_TEXT
     }
 
+    /// The frames of buttons that are all as narrow as an icon. Centered ones stay in
+    /// the middle of the bar until they would reach what is at its left end.
+    fn icon_frames(&self, count: usize, splits: &[usize]) -> Vec<Rect> {
+        let within = |width: f64, alignment: Alignment| {
+            button_frames(count, splits, self.compact, width, self.height, alignment)
+        };
+        let frames = within(self.max_width, self.alignment);
+        if frames.first().is_none_or(|first| first.x >= self.lead + PADDING) {
+            return frames;
+        }
+        let frames = within(self.max_width - self.lead, Alignment::Left);
+        frames.into_iter().map(|f| Rect { x: f.x + self.lead, ..f }).collect()
+    }
+
     /// The frames of these buttons. Labeled ones share what the others leave, and
     /// shrink together. Once they are as narrow as an icon, all buttons are
     /// treated the same, as by `button_frames`.
     pub fn frames(&self, items: &[Item]) -> Vec<Rect> {
         let splits = splits(items);
         let Some(share) = self.share(items).filter(|share| *share > self.compact) else {
-            return button_frames(
-                items.len(),
-                &splits,
-                self.compact,
-                self.max_width,
-                self.height,
-                self.alignment,
-            );
+            return self.icon_frames(items.len(), &splits);
         };
         let width = |item: &Item| match item.label {
             Some(_) => share.min(self.widest()),
@@ -607,11 +625,11 @@ impl Row {
         let total: f64 = items.iter().map(width).sum();
         let total = total + SEPARATOR * splits.len() as f64;
         let start = match self.alignment {
-            Alignment::Left => PADDING,
+            Alignment::Left => self.lead + PADDING,
             Alignment::Center => ((self.max_width - total) / 2.0)
                 .round()
                 .min(self.max_width - PADDING - self.reserve - total)
-                .max(PADDING),
+                .max(self.lead + PADDING),
         };
         let mut x = start;
         items
@@ -1333,7 +1351,7 @@ mod tests {
     }
 
     fn row(max_width: f64, alignment: Alignment) -> Row {
-        Row { compact: 44.0, max_width, reserve: 0.0, height: 48.0, alignment }
+        Row { compact: 44.0, max_width, lead: 0.0, reserve: 0.0, height: 48.0, alignment }
     }
 
     #[test]
@@ -1513,6 +1531,47 @@ mod tests {
                 assert!(end <= max_width - PADDING - 200.0 + 0.5, "{max_width}: {end}");
             }
         }
+    }
+
+    #[test]
+    fn icons_make_way_for_what_is_at_the_left_end() {
+        let items = vec![Item::trash(false); 6];
+        // The icons take 264, so they start at 368 in the middle.
+        let first = |lead, max_width, alignment| {
+            let frames = Row { lead, ..row(max_width, alignment) }.frames(&items);
+            assert_eq!(frames.len(), 6);
+            assert!(frames[5].right() <= max_width - PADDING);
+            frames[0].x
+        };
+        assert_eq!(first(150.0, 1000.0, Alignment::Center), 368.0, "it does not reach them");
+        assert_eq!(first(400.0, 1000.0, Alignment::Center), 410.0);
+        assert_eq!(first(150.0, 1000.0, Alignment::Left), 160.0);
+        assert_eq!(first(150.0, 400.0, Alignment::Center), 160.0, "they shrink");
+    }
+
+    #[test]
+    fn labels_make_way_for_what_is_at_the_left_end() {
+        let (s, apps) = several(&[]);
+        let items = split(&apps, s.focused);
+        for alignment in [Alignment::Left, Alignment::Center] {
+            let row = Row { lead: 150.0, reserve: 100.0, ..row(760.0, alignment) };
+            let frames = row.frames(&items);
+            assert!(frames[0].x >= 150.0 + PADDING);
+            assert!(frames.last().unwrap().right() <= 760.0 - PADDING - 100.0 + 0.5);
+        }
+    }
+
+    #[test]
+    fn what_is_at_the_left_end_goes_before_icons_get_narrower() {
+        let combined = vec![Item::trash(false); 6];
+        let labeled = vec![Item::trash(false); 9];
+        let buttons = Buttons { combined, labeled };
+        let fits = |max_width, combine| {
+            buttons.leave_lead(combine, &Row { lead: 150.0, ..row(max_width, Alignment::Center) })
+        };
+        assert!(fits(434.0, Combine::Always) && !fits(433.0, Combine::Always));
+        assert!(fits(434.0, Combine::WhenFull), "then there are no labels");
+        assert!(fits(566.0, Combine::Never) && !fits(565.0, Combine::Never));
     }
 
     #[test]

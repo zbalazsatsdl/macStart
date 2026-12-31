@@ -56,6 +56,7 @@ use crate::platform::worker::{self, Move, Observation, Report, Request, WindowAc
 use crate::platform::{ax, dock, spotlight, window_server};
 use crate::rewind::{self, History, Session};
 use crate::slices::Slice;
+use crate::stats::Stats;
 use crate::ui::bar::{Bar, BarView};
 use crate::ui::flyout::{Flyout, PREVIEW};
 use crate::ui::ghost::Ghost;
@@ -115,8 +116,8 @@ pub fn controller() -> Option<&'static Controller> {
     CONTROLLER.with(|c| c.get().copied())
 }
 
-/// The features in `carry`, `dust`, `numbers`, `pairs`, `rewind`, `slices` and `watch`
-/// each add their own methods and use the fields named after them.
+/// The features in `carry`, `dust`, `numbers`, `pairs`, `rewind`, `slices`, `stats` and
+/// `watch` each add their own methods and use the fields named after them.
 pub struct Controller {
     pub mtm: MainThreadMarker,
     pub config: RefCell<Config>,
@@ -179,6 +180,7 @@ pub struct Controller {
     pub rewind: RefCell<Option<Session>>,
     pub map: Lazy<Map>,
     pub slices: RefCell<Vec<Slice>>,
+    pub stats: RefCell<Stats>,
     pub picker: Lazy<Picker>,
     /// The window that the picker shows, and the bar that gets the slice.
     pub choosing: RefCell<Option<(Window, DisplayId)>>,
@@ -507,6 +509,7 @@ impl Controller {
             rewind: RefCell::new(None),
             map: Lazy::new(mtm),
             slices: RefCell::default(),
+            stats: RefCell::default(),
             picker: Lazy::new(mtm),
             choosing: RefCell::new(None),
             watches: RefCell::default(),
@@ -656,6 +659,7 @@ impl Controller {
         self.settle_dust();
         if !self.unseen.get() {
             self.check_trash();
+            self.take_stats();
             if self.take_temperature() {
                 self.update_items();
             }
@@ -1606,6 +1610,7 @@ impl Controller {
         }
         self.place_bars();
         self.sync_number_keys();
+        self.take_stats();
         self.take_temperature();
         self.update_items();
         self.listen_for_titles();

@@ -158,8 +158,14 @@ pub struct Config {
     pub heat: bool,
     /// Icons that have faded completely get cobwebs.
     pub cobwebs: bool,
+    /// A penguin surfs on the magnified icons.
+    pub penguin: bool,
     /// Show how many tabs and windows an app has.
     pub counts: bool,
+    /// Show how much memory and processor time is in use.
+    pub stats: bool,
+    /// On every monitor, and not only on the primary one.
+    pub stats_everywhere: bool,
     /// Suggest pairing windows that the user keeps switching between.
     pub suggest_pairs: bool,
     /// Show the Trash next to the folders.
@@ -207,7 +213,10 @@ impl Default for Config {
             throwing: true,
             heat: true,
             cobwebs: true,
+            penguin: true,
             counts: true,
+            stats: true,
+            stats_everywhere: false,
             suggest_pairs: true,
             trash: true,
             warn_accessibility: true,
@@ -330,6 +339,9 @@ mod tests {
             dock_backup: Some(DockBackup { autohide: Some(false), autohide_delay: None }),
             alignment: Alignment::Left,
             combine: Combine::WhenFull,
+            penguin: false,
+            stats: false,
+            stats_everywhere: true,
             number_keys: NumberKeys::OptionCommand,
             color: Some(Color { r: 0x1e, g: 0x90, b: 0xff }),
             outline_color: Some(Color { r: 0xff, g: 0, b: 0 }),
@@ -381,7 +393,8 @@ mod tests {
         assert_eq!(config.height, 96.0);
         assert_eq!(config.magnification, 1.0);
         assert_eq!(config.pins_on, PinsOn::PrimaryMonitor);
-        assert!(config.keep_windows_clear);
+        assert!(config.keep_windows_clear && config.penguin && config.stats);
+        assert!(!config.stats_everywhere, "as before there was a choice");
         assert_eq!(config.combine, Combine::Always, "as before there was a choice");
         assert_eq!(config.number_keys, NumberKeys::ControlOption);
     }

@@ -58,7 +58,7 @@ macOS ties Accessibility to the code signature. `scripts/bundle.sh` signs with t
 | ⌃⌥ with 1 to 9, or 0 for the tenth | like a click on that button; goes through several windows one by one |
 
 - The bar has the rounded corners of the Dock, but spans the whole monitor. A colored line marks the active app.
-- Minimized windows have their own icons after a separator, one for each app. They are smaller and paler, with an orange minus sign. A pinned app keeps its usual place as well.
+- Minimized windows have their own icons after a separator, one for each app. They are smaller and paler, with a white minus sign on an orange disc. A pinned app keeps its usual place as well.
 - A window that spans monitors belongs to the one showing most of it. Windows in other Spaces and minimized windows count too.
 - An app that runs without any window (often Finder) has no monitor, so it appears on the primary one.
 - An icon bounces while its app is starting.
@@ -115,7 +115,7 @@ A jar puts a group of windows away into one icon, for example everything that be
 
 Pair the windows that belong together, such as the editor of a project and the browser window that shows it. While one of them is in front, a click on the app of the other goes to that very window. So the same Chrome icon opens another window for each project, and the icon of the editor leads back to the right one.
 
-To pair two windows, drag the icon of one app onto the icon of the other, on the same bar or on that of another monitor. The other icon lights up when it is hit. If an app has several windows and none of them is in front, a menu asks which one is meant. **Unpair** in the menu of an app parts them, and **Pair With…** pairs a window with the one in front.
+To pair two windows, drag the icon of one app onto the icon of the other, on the same bar or on that of another monitor. The other icon lights up when it is hit. If an app has several windows and none of them is in front, a menu asks which one is meant. **Unpair** in the menu of an app parts them, and **Pair with … Window** pairs a window with the one in front, which it names.
 
 - A pair has a color. Its dot shows on the windows above the bar and below the icons of their apps. While a paired window is in front, the icons that a click leads through have only the dot of that pair.
 - Icons can also be dragged into another order. Let go on the middle of another icon to pair them. Go past its middle, and the two trade places.
@@ -130,6 +130,32 @@ To pair two windows, drag the icon of one app onto the icon of the other, on the
 ### Heat and cobwebs
 
 The icon of an app glows when it keeps the processor busy: from 40% of a core, and the most at two and a half cores. Helper processes count for their app. Its menu shows the exact number. Icons that have nearly faded from disuse get cobwebs, which go away when you use the app.
+
+### Memory and processor
+
+The left end of the bar on the primary monitor, or on all of them if you like, shows two lines of statistics, with meters as in htop:
+
+| | Meaning |
+|---|---|
+| Mem | memory in use and installed, counted like **Memory Used** in Activity Monitor: files that are only cached are left out |
+| Swp | swap space in use, and how much macOS has set aside so far |
+| CPU | how busy all cores together were since the last look, usually over 10 seconds; 100% means that every core is busy |
+| App | the memory of MacStart itself |
+
+- CPU is an average, so a short spike does not make it jump. Which app is behind it shows in the glow of its icon.
+- The numbers are read about every 10 seconds, together with everything else that nobody announces. No other process is asked for them.
+- Centered icons move aside if they would reach the statistics. If the bar gets too full for both, the statistics go.
+
+### Surfing penguin
+
+Magnified icons make a wave that follows the pointer. Water rises behind them, and a small penguin rides it on a surfboard. He is as large as the icon below him.
+
+- Move slowly, and he balances. Move fast, and he does a backflip.
+- Click an app, and he cheers with a little heart.
+- Stop moving, and he falls asleep on the icon that you point at. After six seconds of sleep nothing moves any more, to save energy.
+- The faster you move, the rougher the water. A click or a backflip makes it splash, and it is calm while he sleeps.
+- He goes when the pointer leaves the bar, and the water with him. Pointing at him is like pointing at the icon, and the flyout opens above him.
+- He needs magnification, so he does not come to bars that show labels. He also stays away while **Reduce motion** is on in System Settings.
 
 ### Tell me when it's done
 
@@ -184,7 +210,10 @@ Right-click an app or an empty part of the bar and choose **MacStart Settings…
 | Throw icons to other monitors | on | dragging them there always works |
 | Busy apps glow | on | |
 | Cobwebs on forgotten apps | on | needs a time after which unused icons fade |
+| Penguin surfs on magnified icons | on | with the water; needs magnification |
 | Count tabs and windows | on | the gray numbers; the red badges stay |
+| Memory and processor use | on | the statistics at the left end of the bar on the primary monitor |
+| Memory and processor use on all monitors | off | shows them on every bar; needs the setting above |
 | Suggest windows to pair | on | asks when you keep switching between the same two windows; pairs work either way |
 
 The window also has the pins, zoomed windows, macOS Dock, login and permission settings. Everything is stored in `~/Library/Application Support/MacStart/config.toml`.
@@ -199,12 +228,13 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `platform/tabs.rs` | How many tabs each window has, and when to count them again. |
 | `platform/dock.rs`, `platform/files.rs`, `platform/thumbnails.rs` | The macOS Dock, folders and the Trash, and pictures of windows. |
 | `platform/cpu.rs` | How much processor time each process has used. |
+| `platform/system.rs` | How much memory and processor time the whole Mac uses. |
 | `platform/hotkeys.rs` | Shortcuts that work in every app, through Carbon's hot keys. They need no permission. |
-| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs`, `numbers.rs`, `pairs.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
+| `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs`, `numbers.rs`, `pairs.rs`, `penguin.rs`, `stats.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
 | `ui/` | The bar, flyout, menus and settings window, made with AppKit. |
 | `app.rs` | The controller that ties them together. |
 
-The window server tells MacStart when windows change, so it hardly does anything while nothing happens. Badges, tabs, busy apps and the Trash are not announced. It looks at those every 10 seconds, and at the list of all windows once a minute, just to be safe. If the announcements are not available, it looks at everything twice a second instead. The window server does not announce new titles. They are read again when the pointer comes to a bar, and while windows can have labels every app is asked to announce its own through Accessibility; those that cannot are asked every 10 seconds. The bar is made of layers that the window server puts together, and icons are drawn once per size. The settings window, the flyout and the other panels only take memory while they are in use.
+The window server tells MacStart when windows change, so it hardly does anything while nothing happens. Badges, tabs, busy apps, memory and the Trash are not announced. It looks at those every 10 seconds, and at the list of all windows once a minute, just to be safe. If the announcements are not available, it looks at everything twice a second instead. The window server does not announce new titles. They are read again when the pointer comes to a bar, and while windows can have labels every app is asked to announce its own through Accessibility; those that cannot are asked every 10 seconds. The bar is made of layers that the window server puts together, and icons are drawn once per size. The settings window, the flyout and the other panels only take memory while they are in use.
 
 To save energy, MacStart looks only once a minute while nobody is at the Mac or a full-screen window hides every bar, and not at all while the monitors sleep, unless it is watching a window. What nobody waits for runs on the efficiency cores. In Low Power Mode, magnification moves in half as many steps. A solid background, with a transparency of 0%, also spares the window server from computing the glass.
 
@@ -213,7 +243,7 @@ A few functions are private to Apple: `_AXUIElementGetWindow`, `CGSCopySpacesFor
 ```sh
 cargo test
 target/debug/macstart --dump          # what each bar would show, as text
-target/debug/macstart --render DIR    # the bars and the settings window as PNG files
+target/debug/macstart --render DIR    # the bars, the penguin and the settings window as PNG files
 ```
 
 `MACSTART_CONFIG=/some/file.toml` uses another settings file. The app's icon is `resources/icon.svg`; run `scripts/icon.sh` after changing it.

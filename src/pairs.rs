@@ -512,7 +512,7 @@ impl Controller {
         let with_front = |w: &Window| front.is_some_and(|f| are_paired(&config.pairs, f.id, w.id));
         let mut out = vec![];
         if let Some(front) = front {
-            let title = format!("Pair With “{}”", label(front, &snapshot, 40));
+            let title = pair_title(front, &snapshot);
             let entry = |title: String, w: &Window| {
                 Entry::checked(title, Action::Pair(front.clone(), w.clone()), with_front(w))
             };
@@ -655,6 +655,18 @@ fn may_pair(front: &Window, other: &Window, snapshot: &Snapshot) -> bool {
 fn label(window: &Window, snapshot: &Snapshot, max: usize) -> String {
     let app = || snapshot.apps.iter().find(|a| a.pid == window.pid).map(|a| a.name.as_str());
     shorten(window.title.as_deref().or_else(app).unwrap_or("Untitled"), max)
+}
+
+/// What the menu calls pairing with the window in front. It names the app too, as
+/// the title alone can read like a part of the command.
+fn pair_title(front: &Window, snapshot: &Snapshot) -> String {
+    let app = snapshot.apps.iter().find(|a| a.pid == front.pid).map(|a| a.name.as_str());
+    let title = front.title.as_deref().filter(|t| !t.is_empty()).map(|t| shorten(t, 40));
+    match (app, title) {
+        (Some(app), Some(title)) => format!("Pair with {app} Window “{title}”"),
+        (Some(app), None) => format!("Pair with {app} Window"),
+        (None, title) => format!("Pair with “{}”", title.as_deref().unwrap_or("Untitled")),
+    }
 }
 
 #[cfg(test)]
@@ -864,6 +876,14 @@ mod tests {
         toggle(&mut pairs, member(STOREFRONT), member(PORT_4000));
         toggle(&mut pairs, member(PORT_3000), member(STOREFRONT));
         assert!(pairs.is_empty());
+    }
+
+    #[test]
+    fn the_menu_names_the_app_and_the_window_to_pair_with() {
+        let mut s = desk(STOREFRONT);
+        assert_eq!(pair_title(&s.windows[0], &s), "Pair with App 1 Window “title 1”");
+        s.windows[0].title = None;
+        assert_eq!(pair_title(&s.windows[0], &s), "Pair with App 1 Window");
     }
 
     #[test]

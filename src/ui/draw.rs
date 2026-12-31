@@ -3,7 +3,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName,
+    NSBezierPath, NSColor, NSColorSpace, NSCompositingOperation, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSLineBreakMode,
     NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStringDrawing, NSTextAlignment,
 };
@@ -23,6 +23,13 @@ pub fn ns(r: Rect) -> NSRect {
 pub fn color(Color { r, g, b }: Color) -> Retained<NSColor> {
     let [r, g, b] = [r, g, b].map(|v| f64::from(v) / 255.0);
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
+}
+
+/// Red, green, blue and alpha of a color as it looks right now. Some follow the
+/// appearance.
+pub fn components(color: &NSColor) -> Option<[f64; 4]> {
+    let rgb = color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    Some([rgb.redComponent(), rgb.greenComponent(), rgb.blueComponent(), rgb.alphaComponent()])
 }
 
 /// The color of the dots of a pair. Blue comes late, as it is close to the line
@@ -88,6 +95,14 @@ pub fn symbol(name: &str, disc: Rect, background: &NSColor) {
     if let Some(symbol) = icons::symbol(name) {
         image(&symbol, disc.inset(disc.w * 0.18, disc.h * 0.18), 1.0);
     }
+}
+
+/// Draws a minus sign on a disc. The system's symbol is too thin to be seen at the
+/// size of a mark on an icon.
+pub fn minus(disc: Rect, background: &NSColor) {
+    fill(disc, disc.h / 2.0, background);
+    let bar = disc.inset(disc.w * 0.2, disc.h * 0.41);
+    fill(bar, bar.h / 2.0, &NSColor::whiteColor());
 }
 
 /// Scales the image to fit inside `rect`, keeping its proportions.

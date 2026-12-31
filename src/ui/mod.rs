@@ -10,8 +10,10 @@ pub mod layers;
 pub mod lazy;
 pub mod map;
 pub mod menu;
+pub mod penguin;
 pub mod picker;
 pub mod settings;
+pub mod stats;
 
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};

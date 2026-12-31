@@ -55,7 +55,10 @@ struct Widgets {
     throwing: Retained<NSButton>,
     heat: Retained<NSButton>,
     cobwebs: Retained<NSButton>,
+    penguin: Retained<NSButton>,
     counts: Retained<NSButton>,
+    stats: Retained<NSButton>,
+    stats_everywhere: Retained<NSButton>,
     suggest_pairs: Retained<NSButton>,
     control: Retained<NSButton>,
     previews: Retained<NSButton>,
@@ -180,7 +183,10 @@ impl Widgets {
         c.throwing = is_on(&self.throwing);
         c.heat = is_on(&self.heat);
         c.cobwebs = is_on(&self.cobwebs);
+        c.penguin = is_on(&self.penguin);
         c.counts = is_on(&self.counts);
+        c.stats = is_on(&self.stats);
+        c.stats_everywhere = is_on(&self.stats_everywhere);
         c.suggest_pairs = is_on(&self.suggest_pairs);
     }
 
@@ -245,7 +251,11 @@ impl Widgets {
         set_on(&self.throwing, c.throwing);
         set_on(&self.heat, c.heat);
         set_on(&self.cobwebs, c.cobwebs);
+        set_on(&self.penguin, c.penguin);
         set_on(&self.counts, c.counts);
+        set_on(&self.stats, c.stats);
+        set_on(&self.stats_everywhere, c.stats_everywhere);
+        self.stats_everywhere.setEnabled(c.stats);
         set_on(&self.suggest_pairs, c.suggest_pairs);
         set_on(&self.login, status.starts_at_login);
         for (button, allowed) in [
@@ -327,7 +337,11 @@ impl SettingsWindow {
             throwing: builder.checkbox("Throw icons to other monitors", sel!(changed:)),
             heat: builder.checkbox("Busy apps glow", sel!(changed:)),
             cobwebs: builder.checkbox("Cobwebs on forgotten apps", sel!(changed:)),
+            penguin: builder.checkbox("Penguin surfs on magnified icons", sel!(changed:)),
             counts: builder.checkbox("Count tabs and windows", sel!(changed:)),
+            stats: builder.checkbox("Memory and processor use", sel!(changed:)),
+            stats_everywhere: builder
+                .checkbox("Memory and processor use on all monitors", sel!(changed:)),
             suggest_pairs: builder.checkbox("Suggest windows to pair", sel!(changed:)),
             control: builder.button("Allow…", sel!(allowControl:)),
             previews: builder.button("Allow…", sel!(allowPreviews:)),
@@ -374,7 +388,10 @@ impl SettingsWindow {
             ("", &w.throwing, None),
             ("", &w.heat, None),
             ("", &w.cobwebs, None),
+            ("", &w.penguin, None),
             ("", &w.counts, None),
+            ("", &w.stats, None),
+            ("", &w.stats_everywhere, None),
             ("", &w.suggest_pairs, None),
         ]);
         start_group(&extras, 3);
