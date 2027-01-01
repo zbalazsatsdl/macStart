@@ -55,7 +55,7 @@ impl Stats {
             .as_ref()
             .is_none_or(|(last, _)| now.duration_since(*last) >= Duration::from_secs(60))
         {
-            let text = system::disks()
+            let mut text: Vec<Figure> = system::disks()
                 .into_iter()
                 .map(|(name, free, total)| Figure {
                     label: name,
@@ -63,6 +63,9 @@ impl Stats {
                     percent: Some(percent(1.0 - free as f64 / total as f64)),
                 })
                 .collect();
+            if let Some(seconds) = system::uptime() {
+                text.push(Figure { label: "Up".into(), text: uptime(seconds), percent: None });
+            }
             self.disks = Some((now, text));
         }
     }
@@ -90,6 +93,16 @@ impl Stats {
                 percent: None,
             },
         }
+    }
+}
+
+fn uptime(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    if hours < 24 {
+        format!("{hours}h {}m", minutes % 60)
+    } else {
+        format!("{}d {}h {}m", hours / 24, hours % 24, minutes % 60)
     }
 }
 
@@ -178,6 +191,13 @@ mod tests {
     use super::*;
 
     const GIGA: u64 = 1 << 30;
+
+    #[test]
+    fn uptime_counts_full_days() {
+        assert_eq!(uptime(59), "0h 0m");
+        assert_eq!(uptime(86400), "1d 0h 0m");
+        assert_eq!(uptime(90060), "1d 1h 1m");
+    }
 
     #[test]
     fn amounts_are_short() {

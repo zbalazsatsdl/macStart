@@ -133,7 +133,7 @@ The icon of an app glows when it keeps the processor busy: from 40% of a core, a
 
 ### Memory, processor and disks
 
-The right end shows free and total space in blue meters. The fill shows the fraction used. There is one meter for the startup disk (Mac) and one for each local drive mounted under `/Volumes`. The figures use decimal units and refresh about once a minute while the bar is active. They share the settings below with the left end and may be clipped or hidden when space is tight.
+The right end shows free and total space in blue meters. The fill shows the fraction used. There is one meter for the startup disk (Mac) and one for each local drive mounted under `/Volumes`. The Up row shows time since the Mac started, including sleep. Disk figures use decimal units and refresh about once a minute while the bar is active. Both disks and uptime share the settings below with the left end and may be clipped or hidden when space is tight.
 
 The left end of the bar on the primary monitor, or on all of them if you like, shows two lines of statistics, with meters as in htop:
 

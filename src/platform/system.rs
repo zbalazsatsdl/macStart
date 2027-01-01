@@ -151,6 +151,11 @@ pub fn disks() -> Vec<(String, u64, u64)> {
     disks
 }
 
+pub fn uptime() -> Option<u64> {
+    let boot: libc::timeval = value([libc::CTL_KERN, libc::KERN_BOOTTIME])?;
+    let elapsed = std::time::SystemTime::UNIX_EPOCH.elapsed().ok()?;
+    elapsed.as_secs().checked_sub(boot.tv_sec.try_into().ok()?)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
