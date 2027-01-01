@@ -1,4 +1,4 @@
-//! What the statistics at the left end of the bar look like: two lines of meters with
+//! What the statistics at both ends of the bar look like: two lines of meters with
 //! their numbers in them, as in htop.
 
 use std::cell::RefCell;
@@ -120,7 +120,7 @@ impl StatsLayer {
 }
 
 fn draw_all(look: &Look, ink: &NSColor) {
-    let Figures { memory, swap, cpu, own } = &look.figures;
+    let Figures { memory, swap, cpu, own, .. } = &look.figures;
     let columns = [
         [(memory, NSColor::systemGreenColor()), (swap, NSColor::systemOrangeColor())],
         [(cpu, NSColor::systemBlueColor()), (own, NSColor::clearColor())],

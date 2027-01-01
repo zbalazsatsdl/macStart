@@ -105,6 +105,52 @@ fn ticks() -> Option<Ticks> {
     Some(Ticks { busy, idle: of(libc::CPU_STATE_IDLE) })
 }
 
+/// Copy the mount table into our own buffer so other threads can read it too.
+pub fn disks() -> Vec<(String, u64, u64)> {
+    // SAFETY: A null buffer asks for the number of mounts.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return vec![];
+    }
+    let mut mounts = Vec::<libc::statfs>::with_capacity(count as usize + 8);
+    let bytes = mounts.capacity() * std::mem::size_of::<libc::statfs>();
+    // SAFETY: The buffer has room for bytes and only returned entries are read.
+    let read = unsafe { libc::getfsstat(mounts.as_mut_ptr(), bytes as i32, libc::MNT_NOWAIT) };
+    if read <= 0 {
+        return vec![];
+    }
+    // SAFETY: getfsstat initialized these entries.
+    unsafe { mounts.set_len((read as usize).min(mounts.capacity())) };
+    let mut disks = Vec::new();
+    for mount in mounts {
+        if mount.f_flags as i32 & libc::MNT_LOCAL == 0 {
+            continue;
+        }
+        let path = mount.f_mntonname.map(|c| c as u8);
+        let Ok(path) = std::ffi::CStr::from_bytes_until_nul(&path) else { continue };
+        let name = path.to_string_lossy();
+        let label = match name.as_ref() {
+            "/Volumes/Recovery" if mount.f_flags as i32 & libc::MNT_DONTBROWSE != 0 => continue,
+            "/" => "Mac",
+            _ => match name.strip_prefix("/Volumes/") {
+                Some(volume) if !volume.contains('/') => volume,
+                _ => continue,
+            },
+        };
+        let mut info = mount;
+        // SAFETY: The mount path is terminated and info is writable.
+        if unsafe { libc::statfs(path.as_ptr(), &mut info) } == 0 && info.f_blocks > 0 {
+            let block = u64::from(info.f_bsize);
+            disks.push((
+                label.to_owned(),
+                info.f_bavail.saturating_mul(block),
+                info.f_blocks.saturating_mul(block),
+            ));
+        }
+    }
+    disks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

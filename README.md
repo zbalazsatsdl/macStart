@@ -131,7 +131,9 @@ To pair two windows, drag the icon of one app onto the icon of the other, on the
 
 The icon of an app glows when it keeps the processor busy: from 40% of a core, and the most at two and a half cores. Helper processes count for their app. Its menu shows the exact number. Icons that have nearly faded from disuse get cobwebs, which go away when you use the app.
 
-### Memory and processor
+### Memory, processor and disks
+
+The right end shows free and total space for the startup disk (Mac) and local drives mounted under `/Volumes`. The figures use decimal units and refresh about once a minute while the bar is active. They share the settings below with the left end and may be clipped or hidden when space is tight.
 
 The left end of the bar on the primary monitor, or on all of them if you like, shows two lines of statistics, with meters as in htop:
 
@@ -212,7 +214,7 @@ Right-click an app or an empty part of the bar and choose **MacStart Settings…
 | Cobwebs on forgotten apps | on | needs a time after which unused icons fade |
 | Penguin surfs on magnified icons | on | with the water; needs magnification |
 | Count tabs and windows | on | the gray numbers; the red badges stay |
-| Memory and processor use | on | the statistics at the left end of the bar on the primary monitor |
+| Memory and processor use | on | the statistics at both ends of the bar on the primary monitor |
 | Memory and processor use on all monitors | off | shows them on every bar; needs the setting above |
 | Suggest windows to pair | on | asks when you keep switching between the same two windows; pairs work either way |
 
@@ -228,7 +230,7 @@ The window also has the pins, zoomed windows, macOS Dock, login and permission s
 | `platform/tabs.rs` | How many tabs each window has, and when to count them again. |
 | `platform/dock.rs`, `platform/files.rs`, `platform/thumbnails.rs` | The macOS Dock, folders and the Trash, and pictures of windows. |
 | `platform/cpu.rs` | How much processor time each process has used. |
-| `platform/system.rs` | How much memory and processor time the whole Mac uses. |
+| `platform/system.rs` | Memory, processor use and local disk space. |
 | `platform/hotkeys.rs` | Shortcuts that work in every app, through Carbon's hot keys. They need no permission. |
 | `carry.rs`, `watch.rs`, `rewind.rs`, `slices.rs`, `dust.rs`, `places.rs`, `launches.rs`, `jars.rs`, `heat.rs`, `numbers.rs`, `pairs.rs`, `penguin.rs`, `stats.rs` | One feature each: its rules, which are unit tested, and what the controller does with them. |
 | `ui/` | The bar, flyout, menus and settings window, made with AppKit. |

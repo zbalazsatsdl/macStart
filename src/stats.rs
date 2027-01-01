@@ -23,6 +23,7 @@ pub struct Figure {
 /// From top to bottom, and then from left to right.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Figures {
+    pub disk: String,
     pub memory: Figure,
     pub swap: Figure,
     pub cpu: Figure,
@@ -31,6 +32,7 @@ pub struct Figures {
 
 #[derive(Default)]
 pub struct Stats {
+    disks: Option<(Instant, String)>,
     last: Option<(Instant, Reading)>,
     /// How busy the processor was between the last two readings, from 0 to 1.
     busy: Option<f64>,
@@ -47,6 +49,23 @@ impl Stats {
         self.busy = before.zip(reading.ticks).and_then(|(then, now)| busy(then, now));
     }
 
+    pub fn read_disks(&mut self, now: Instant) {
+        if self
+            .disks
+            .as_ref()
+            .is_none_or(|(last, _)| now.duration_since(*last) >= Duration::from_secs(60))
+        {
+            let text = system::disks()
+                .into_iter()
+                .map(|(name, free, total)| {
+                    format!("{name}  {} free / {} total", capacity(free), capacity(total))
+                })
+                .collect::<Vec<_>>()
+                .join("    ");
+            self.disks = Some((now, text));
+        }
+    }
+
     pub fn figures(&self) -> Figures {
         let reading = self.last.map(|(_, reading)| reading).unwrap_or_default();
         let meter = |label, share: Option<Share>| Figure {
@@ -56,6 +75,7 @@ impl Stats {
         };
         let busy = self.busy.map(percent);
         Figures {
+            disk: self.disks.as_ref().map(|(_, text)| text.clone()).unwrap_or_default(),
             memory: meter("Mem", reading.memory),
             swap: meter("Swp", reading.swap),
             cpu: Figure {
@@ -69,6 +89,17 @@ impl Stats {
                 percent: None,
             },
         }
+    }
+}
+
+fn capacity(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 1000.0 {
+        format!("{:.2} TB", gb / 1000.0)
+    } else if gb >= 1.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{:.0} MB", gb * 1000.0)
     }
 }
 
@@ -126,6 +157,7 @@ impl Controller {
             if stats.is_due(now) {
                 stats.pass(now, system::read());
             }
+            stats.read_disks(now);
             Some(stats.figures())
         } else {
             self.stats.take();

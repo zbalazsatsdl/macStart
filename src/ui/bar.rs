@@ -134,6 +134,7 @@ struct BarLayers {
     inner: Layer,
     target: Layer,
     desktop: Layer,
+    disk: Caption,
     stats: StatsLayer,
     separators: Vec<Layer>,
     slices: HashMap<u64, Layer>,
@@ -149,6 +150,7 @@ impl BarLayers {
             inner: Layer::on(&root),
             target: Layer::on(&root),
             desktop: Layer::on(&root),
+            disk: Caption::new(&root),
             stats: StatsLayer::new(&root),
             separators: vec![],
             slices: HashMap::new(),
@@ -169,9 +171,7 @@ struct ButtonLayers {
     line: Layer,
     /// Have the colors of pairs of windows.
     dots: [Layer; DOTS],
-    label: Layer,
-    /// The label as it was last drawn, so that it is only drawn when it changes.
-    text: RefCell<Option<(Label, Picture)>>,
+    caption: Caption,
     badge: Layer,
     /// How many tabs and windows there are.
     count: Layer,
@@ -201,8 +201,7 @@ impl ButtonLayers {
             disc: Layer::on(root),
             line: Layer::on(root),
             dots: std::array::from_fn(|_| Layer::on(root)),
-            label: Layer::on(root),
-            text: RefCell::default(),
+            caption: Caption::new(root),
             badge: Layer::on(root),
             count: Layer::on(root),
             number: Layer::on(root),
@@ -218,7 +217,7 @@ impl ButtonLayers {
             &self.cobweb,
             &self.disc,
             &self.line,
-            &self.label,
+            &self.caption.label,
             &self.badge,
             &self.count,
             &self.number,
@@ -312,6 +311,7 @@ pub struct Ivars {
     /// The statistics, if this bar has them.
     figures: RefCell<Option<Figures>>,
     /// How large the statistics are at this height of the bar, once that is known.
+    disk_width: Cell<Option<f64>>,
     stats_sizes: Cell<Option<Sizes>>,
     /// What the statistics take from the left end of the shelf. 0 if they do not show.
     lead: Cell<f64>,
@@ -491,6 +491,7 @@ impl BarView {
             mate: RefCell::default(),
             jumps: RefCell::default(),
             figures: RefCell::default(),
+            disk_width: Cell::default(),
             stats_sizes: Cell::new(None),
             lead: Cell::new(0.0),
             slices: RefCell::default(),
@@ -606,6 +607,7 @@ impl BarView {
         // The sizes may be others now.
         icons::clear();
         self.ivars().config.replace(config.clone());
+        self.ivars().disk_width.set(None);
         self.ivars().stats_sizes.set(None);
         self.arrange();
         self.refresh();
@@ -749,8 +751,8 @@ impl BarView {
             return;
         }
         let before = v.figures.replace(figures.cloned());
-        if before.is_some() != figures.is_some() {
-            // The buttons have another room now.
+        if before.as_ref().map(|f| &f.disk) != figures.map(|f| &f.disk) {
+            v.disk_width.set(None);
             self.arrange();
         }
         if v.lead.get() > 0.0 {
@@ -813,7 +815,7 @@ impl BarView {
         let left = icons.last().map_or(shelf.x + PADDING, |last| {
             last.right() + Magnifier::new(scale, shelf.w).overflow(last.w) + PADDING
         });
-        let right = shelf.right() - end_margin(&v.config.borrow());
+        let right = shelf.right() - end_margin(&v.config.borrow()) - self.disk_room();
         let sizes: Vec<(f64, f64)> = slices.iter().map(|s| s.size).collect();
         let frames = slice_frames(&sizes, left, right, shelf.h - 2.0 * SLICE_MARGIN);
         let top = shelf.y + SLICE_MARGIN;
@@ -930,7 +932,7 @@ impl BarView {
         let scale = self.magnification();
         let mut magnifier = Magnifier::new(scale, self.bounds().size.width - 2.0 * self.gap());
         magnifier.limits.0 += self.gap() + self.ivars().lead.get();
-        magnifier.limits.1 += self.gap();
+        magnifier.limits.1 += self.gap() - self.disk_room();
         if let Some((_, first)) = self.slice_frames().first() {
             magnifier.limits.1 = magnifier.limits.1.min(first.x - PADDING / 2.0);
         }
@@ -945,7 +947,7 @@ impl BarView {
     /// What the buttons have to fit into.
     fn row(&self) -> Row {
         let compact = self.compact_width();
-        let reserve = self.slice_room();
+        let reserve = self.slice_room() + self.disk_room();
         let config = self.ivars().config.borrow();
         let max_width = self.bounds().size.width - 2.0 * config.gap;
         Row {
@@ -1536,15 +1538,38 @@ impl BarView {
         }
     }
 
+    fn disk_room(&self) -> f64 {
+        let v = self.ivars();
+        let figures = v.figures.borrow();
+        let Some(f) = figures.as_ref().filter(|f| !f.disk.is_empty()) else { return 0.0 };
+        let config = v.config.borrow();
+        let width = v.disk_width.get().unwrap_or_else(|| {
+            let font = NSFont::systemFontOfSize((config.height / 4.0).clamp(11.0, 14.0).round());
+            draw::text_size(&f.disk, &font).0.ceil() + PADDING + end_margin(&config)
+        });
+        v.disk_width.set(Some(width));
+        width.min(self.bounds().size.width / 3.0)
+    }
+
     fn update_stats(&self, layers: &BarLayers, density: f64) {
         let v = self.ivars();
         let figures = v.figures.borrow();
         let Some(figures) = figures.as_ref().filter(|_| v.lead.get() > 0.0) else {
+            layers.disk.label.hide();
             layers.stats.hide();
             return;
         };
         let (shelf, config) = (self.shelf(), v.config.borrow());
         let place = (shelf.x + end_margin(&config), shelf.center().1);
+        let x = shelf.right() - self.disk_room() + PADDING;
+        let width = shelf.right() - end_margin(&config) - x;
+        if width > 0.0
+            && self.resting_frames().last().is_none_or(|last| last.right() + PADDING <= x)
+        {
+            update_label(&layers.disk, &config, &figures.disk, (x, width), place.1, density);
+        } else {
+            layers.disk.label.hide();
+        }
         layers.stats.show(figures, self.stats_sizes(), place, &ink(&config), density);
     }
 
@@ -1734,10 +1759,10 @@ impl BarView {
                 1.0
             };
             let carried = pressed && v.carrying.get();
-            layers.label.opacity(if carried { 0.3 } else { paler });
-            update_label(layers, &config, text, (x, width), rest.center().1, density);
+            layers.caption.label.opacity(if carried { 0.3 } else { paler });
+            update_label(&layers.caption, &config, text, (x, width), rest.center().1, density);
         } else {
-            layers.label.hide();
+            layers.caption.label.hide();
         }
 
         let pill = |kind: &str, text: &str, draw_back: fn(Rect)| {
@@ -1855,8 +1880,19 @@ fn draw_number(digit: usize, all: Rect) {
 
 /// Shows a label from `x` on, `width` wide and centered on `middle`. It is drawn
 /// again only if it looks different, as that costs far more than moving it.
+struct Caption {
+    label: Layer,
+    text: RefCell<Option<(Label, Picture)>>,
+}
+
+impl Caption {
+    fn new(root: &CALayer) -> Self {
+        Self { label: Layer::on(root), text: RefCell::default() }
+    }
+}
+
 fn update_label(
-    layers: &ButtonLayers,
+    layers: &Caption,
     config: &Config,
     text: &str,
     (x, width): (f64, f64),

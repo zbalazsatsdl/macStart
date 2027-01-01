@@ -70,6 +70,7 @@ fn look(mtm: MainThreadMarker) -> Look {
     // Everything above has taken a moment, which is enough to see how busy the
     // processor is.
     stats.pass(Instant::now(), system::read());
+    stats.read_disks(Instant::now());
     Look { config, snapshot, bars, figures: stats.figures() }
 }
 
@@ -92,8 +93,9 @@ pub fn dump(mtm: MainThreadMarker) {
     let Look { config, snapshot, bars, figures } = look(mtm);
     println!("accessibility: {}", if snapshot.ax_trusted { "granted" } else { "not granted" });
     if config.stats {
-        let Figures { memory, swap, cpu, own } = &figures;
+        let Figures { memory, swap, cpu, own, .. } = &figures;
         let texts = [memory, swap, cpu, own].map(|f| format!("{} {}", f.label, f.text));
+        println!("disks: {}", figures.disk);
         println!("statistics: {}", texts.join(", "));
     }
     for (display, buttons) in bars {
