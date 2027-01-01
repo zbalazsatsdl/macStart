@@ -95,7 +95,9 @@ pub fn dump(mtm: MainThreadMarker) {
     if config.stats {
         let Figures { memory, swap, cpu, own, .. } = &figures;
         let texts = [memory, swap, cpu, own].map(|f| format!("{} {}", f.label, f.text));
-        println!("disks: {}", figures.disk);
+        for disk in &figures.disk {
+            println!("{}: {}", disk.label, disk.text);
+        }
         println!("statistics: {}", texts.join(", "));
     }
     for (display, buttons) in bars {

@@ -14,7 +14,7 @@ const LEAST: Duration = Duration::from_secs(5);
 /// drawn again for a difference that nobody can see.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Figure {
-    pub label: &'static str,
+    pub label: String,
     pub text: String,
     /// How full its meter is, in percent, if it has one.
     pub percent: Option<u8>,
@@ -23,7 +23,7 @@ pub struct Figure {
 /// From top to bottom, and then from left to right.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Figures {
-    pub disk: String,
+    pub disk: Vec<Figure>,
     pub memory: Figure,
     pub swap: Figure,
     pub cpu: Figure,
@@ -32,7 +32,7 @@ pub struct Figures {
 
 #[derive(Default)]
 pub struct Stats {
-    disks: Option<(Instant, String)>,
+    disks: Option<(Instant, Vec<Figure>)>,
     last: Option<(Instant, Reading)>,
     /// How busy the processor was between the last two readings, from 0 to 1.
     busy: Option<f64>,
@@ -57,19 +57,20 @@ impl Stats {
         {
             let text = system::disks()
                 .into_iter()
-                .map(|(name, free, total)| {
-                    format!("{name}  {} free / {} total", capacity(free), capacity(total))
+                .map(|(name, free, total)| Figure {
+                    label: name,
+                    text: format!("{} free / {}", capacity(free), capacity(total)),
+                    percent: Some(percent(1.0 - free as f64 / total as f64)),
                 })
-                .collect::<Vec<_>>()
-                .join("    ");
+                .collect();
             self.disks = Some((now, text));
         }
     }
 
     pub fn figures(&self) -> Figures {
         let reading = self.last.map(|(_, reading)| reading).unwrap_or_default();
-        let meter = |label, share: Option<Share>| Figure {
-            label,
+        let meter = |label: &str, share: Option<Share>| Figure {
+            label: label.to_owned(),
             text: share.map_or_else(unknown, of_total),
             percent: Some(share.map_or(0, |s| percent(s.used as f64 / s.total.max(1) as f64))),
         };
@@ -79,12 +80,12 @@ impl Stats {
             memory: meter("Mem", reading.memory),
             swap: meter("Swp", reading.swap),
             cpu: Figure {
-                label: "CPU",
+                label: "CPU".into(),
                 text: busy.map_or_else(unknown, |busy| format!("{busy}%")),
                 percent: Some(busy.unwrap_or(0)),
             },
             own: Figure {
-                label: "App",
+                label: "App".into(),
                 text: reading.own.map_or_else(unknown, amount),
                 percent: None,
             },

@@ -147,7 +147,7 @@ fn draw_figure(
     ink: &NSColor,
 ) {
     let paler = ink.colorWithAlphaComponent(0.65);
-    draw::text(figure.label, label, &label_font(font), &paler, NSTextAlignment::Left);
+    draw::text(&figure.label, label, &label_font(font), &paler, NSTextAlignment::Left);
     if let Some(percent) = figure.percent {
         const RADIUS: f64 = 3.0;
         draw::fill(meter, RADIUS, &ink.colorWithAlphaComponent(0.14));
@@ -159,6 +159,69 @@ fn draw_figure(
     let number = meter.inset(PAD, 0.0);
     draw::text(&figure.text, number, &number_font(font), ink, NSTextAlignment::Right);
 }
+
+#[derive(PartialEq)]
+struct DiskLook {
+    disks: Vec<Figure>,
+    width: f64,
+    sizes: Sizes,
+    density: f64,
+    ink: [f64; 4],
+}
+
+pub struct DiskLayer {
+    layer: Layer,
+    drawn: RefCell<Option<(DiskLook, Picture)>>,
+}
+
+impl DiskLayer {
+    pub fn new(root: &CALayer) -> Self {
+        Self { layer: Layer::on(root), drawn: RefCell::default() }
+    }
+
+    pub fn hide(&self) {
+        self.layer.hide();
+    }
+
+    pub fn show(&self, disks: &[Figure], sizes: Sizes, frame: Rect, ink: &NSColor, density: f64) {
+        let Some(color) = draw::components(ink) else { return };
+        let mut drawn = self.drawn.borrow_mut();
+        if drawn.as_ref().is_none_or(|(old, _)| {
+            old.disks != disks
+                || old.width != frame.w
+                || old.sizes != sizes
+                || old.ink != color
+                || old.density != density
+        }) {
+            let look =
+                DiskLook { disks: disks.to_vec(), width: frame.w, sizes, density, ink: color };
+            let picture = icons::drawing((frame.w, frame.h), density, |_| {
+                for (i, disk) in disks.iter().enumerate() {
+                    let x = (i / 2) as f64 * DISK_COLUMN;
+                    let width = (frame.w - x).min(DISK_COLUMN - COLUMN_SPACE);
+                    if width < 115.0 {
+                        break;
+                    }
+                    let y = (i % 2) as f64 * (sizes.line + LINE_SPACE);
+                    let label = Rect::new(x, y, (width * 0.25).floor(), sizes.line);
+                    let meter = Rect::new(
+                        label.right() + LABEL_SPACE,
+                        y,
+                        width - label.w - LABEL_SPACE,
+                        sizes.line,
+                    );
+                    draw_figure(disk, label, meter, sizes.font, &NSColor::systemBlueColor(), ink);
+                }
+            });
+            *drawn = picture.map(|picture| (look, picture));
+        }
+        if let Some((_, picture)) = drawn.as_ref() {
+            self.layer.picture(frame, picture);
+        }
+    }
+}
+
+pub const DISK_COLUMN: f64 = 240.0;
 
 #[cfg(test)]
 mod tests {

@@ -22,7 +22,7 @@ use objc2_quartz_core::CALayer;
 use super::icons::Picture;
 use super::layers::{self, Layer};
 use super::penguin::PenguinLayers;
-use super::stats::{Sizes, StatsLayer};
+use super::stats::{DISK_COLUMN, DiskLayer, Sizes, StatsLayer};
 use super::{Glass, draw, glass_panel, icons};
 use crate::app::{self, MenuFor};
 use crate::config::{Combine, Config};
@@ -134,7 +134,7 @@ struct BarLayers {
     inner: Layer,
     target: Layer,
     desktop: Layer,
-    disk: Caption,
+    disk: DiskLayer,
     stats: StatsLayer,
     separators: Vec<Layer>,
     slices: HashMap<u64, Layer>,
@@ -150,7 +150,7 @@ impl BarLayers {
             inner: Layer::on(&root),
             target: Layer::on(&root),
             desktop: Layer::on(&root),
-            disk: Caption::new(&root),
+            disk: DiskLayer::new(&root),
             stats: StatsLayer::new(&root),
             separators: vec![],
             slices: HashMap::new(),
@@ -311,7 +311,6 @@ pub struct Ivars {
     /// The statistics, if this bar has them.
     figures: RefCell<Option<Figures>>,
     /// How large the statistics are at this height of the bar, once that is known.
-    disk_width: Cell<Option<f64>>,
     stats_sizes: Cell<Option<Sizes>>,
     /// What the statistics take from the left end of the shelf. 0 if they do not show.
     lead: Cell<f64>,
@@ -491,7 +490,6 @@ impl BarView {
             mate: RefCell::default(),
             jumps: RefCell::default(),
             figures: RefCell::default(),
-            disk_width: Cell::default(),
             stats_sizes: Cell::new(None),
             lead: Cell::new(0.0),
             slices: RefCell::default(),
@@ -607,7 +605,6 @@ impl BarView {
         // The sizes may be others now.
         icons::clear();
         self.ivars().config.replace(config.clone());
-        self.ivars().disk_width.set(None);
         self.ivars().stats_sizes.set(None);
         self.arrange();
         self.refresh();
@@ -752,7 +749,6 @@ impl BarView {
         }
         let before = v.figures.replace(figures.cloned());
         if before.as_ref().map(|f| &f.disk) != figures.map(|f| &f.disk) {
-            v.disk_width.set(None);
             self.arrange();
         }
         if v.lead.get() > 0.0 {
@@ -1543,19 +1539,15 @@ impl BarView {
         let figures = v.figures.borrow();
         let Some(f) = figures.as_ref().filter(|f| !f.disk.is_empty()) else { return 0.0 };
         let config = v.config.borrow();
-        let width = v.disk_width.get().unwrap_or_else(|| {
-            let font = NSFont::systemFontOfSize((config.height / 4.0).clamp(11.0, 14.0).round());
-            draw::text_size(&f.disk, &font).0.ceil() + PADDING + end_margin(&config)
-        });
-        v.disk_width.set(Some(width));
-        width.min(self.bounds().size.width / 3.0)
+        (f.disk.len().div_ceil(2) as f64 * DISK_COLUMN + PADDING + end_margin(&config))
+            .min(self.bounds().size.width / 3.0)
     }
 
     fn update_stats(&self, layers: &BarLayers, density: f64) {
         let v = self.ivars();
         let figures = v.figures.borrow();
         let Some(figures) = figures.as_ref().filter(|_| v.lead.get() > 0.0) else {
-            layers.disk.label.hide();
+            layers.disk.hide();
             layers.stats.hide();
             return;
         };
@@ -1566,9 +1558,13 @@ impl BarView {
         if width > 0.0
             && self.resting_frames().last().is_none_or(|last| last.right() + PADDING <= x)
         {
-            update_label(&layers.disk, &config, &figures.disk, (x, width), place.1, density);
+            let sizes = self.stats_sizes();
+            let height = sizes.size().1;
+            let frame =
+                Rect::new(x.round(), (place.1 - height / 2.0).round(), width.floor(), height);
+            layers.disk.show(&figures.disk, sizes, frame, &ink(&config), density);
         } else {
-            layers.disk.label.hide();
+            layers.disk.hide();
         }
         layers.stats.show(figures, self.stats_sizes(), place, &ink(&config), density);
     }
